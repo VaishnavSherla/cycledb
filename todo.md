@@ -1,11 +1,11 @@
 # CycleDB - Disk Based Key Value Store!
 
-- [ ] Naive store and get data
+- [x] Naive store and get data
     1. Append only log
     2. Read entire file - even for missing records
     3. Freq updates would increase log size.
 
-- [ ] Introduce an in-memory index (key -> file offset)
+- [x] Introduce an in-memory index (key -> file offset)
 
 - [ ] Use checksum to detect corrupted records
 

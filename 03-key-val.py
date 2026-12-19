@@ -58,26 +58,48 @@ class Database:
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.path.touch(exist_ok=True)
+        self.keydir : dict[bytes, int] = {}
+        self._rebuild_keydir()
     
-    def put(self, key: bytes, value: bytes):
+    def put(self, key: bytes, value: bytes) -> int:
         record = encode_record(key, value)
         with self.path.open('ab') as f:
+            offset = f.tell()
             written = f.write(record)
             if written != len(record):
                 raise IOError("Failed to write the complete record to the file.")
+        # closing the file could raise error sometimes,
+        # so update the keydir after closing the file
+        self.keydir[key] = offset
+        return self.keydir[key]
     
     def get(self, key: bytes) -> bytes | None:
         validate_key(key)
-        latest_value = None
-        with self.path.open('rb') as file:
+        offset = self.keydir.get(key)
+        if offset is None:
+            return None
+        
+        with self.path.open('rb') as f:
+            f.seek(offset)
+            record = decode_record(f)
+            if record is None:
+                raise InvalidRecordError(f"KeyDir points to EOF at offset {offset}, which is invalid.")
+            
+            stored_key, stored_value = record
+            if stored_key != key:
+                raise InvalidRecordError("Key mismatch in stored record.")
+            return stored_value
+    
+    def _rebuild_keydir(self):
+        self.keydir.clear()
+        with self.path.open('rb') as f:
             while True:
-                record = decode_record(file)
+                offset = f.tell()
+                record = decode_record(f)
                 if record is None:
-                    return latest_value
-                stored_key, stored_value = record
-                if stored_key == key:
-                    latest_value = stored_value
-        return latest_value
+                    break
+                key, _ = record
+                self.keydir[key] = offset
 
 from tempfile import TemporaryDirectory
 
