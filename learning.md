@@ -32,6 +32,10 @@
     4. Get -> lookup offset, seek, read record.
 
 - Errors n limits
-  1. Partial header/value -> error, not clean EOF.
-  2. Failed write -> stop using instance; outcome may be uncertain.
-  3. fsync doesn't make writes atomic.
+    1. Partial header/value -> error, not clean EOF.
+    2. Failed write -> stop using instance; outcome may be uncertain.
+    3. fsync doesn't make writes atomic.
+
+- Checksums
+    1. For detecting data corruption
+    2. 

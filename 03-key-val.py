@@ -1,11 +1,14 @@
 import os
 import struct
+import zlib
 from pathlib import Path
 from typing import BinaryIO
 
 HEADER = struct.Struct(">II")
 MAX_KEY_SIZE = 64 * 1024  # 64 KiB
 MAX_VALUE_SIZE = 1024 * 1024  # 1 MiB
+CHECKSUM = struct.Struct(">I")  # 4 bytes
+# [CHECKSUM][HEADER(KEY LENGTH, VALUE LENGTH)][KEY][VALUE]
 
 class InvalidRecordError(Exception):
     """Stored bytes do not form a valid record."""
@@ -26,13 +29,19 @@ def validate_value(value: bytes) -> None:
 def encode_record(key: bytes, value: bytes) -> bytes:
     validate_key(key)
     validate_value(value)
-    return HEADER.pack(len(key), len(value)) + key + value
+    header = HEADER.pack(len(key), len(value))
+    body = header + key + value
+    checksum = zlib.crc32(body)
+    return CHECKSUM.pack(checksum) + body
 
 def read_record(file: BinaryIO) -> tuple[bytes, bytes] | None:
     # Intended for blocking, buffered regular files.
-    header = file.read(HEADER.size)
-    if header == b"":
+    checksum_bytes = file.read(CHECKSUM.size)
+    if checksum_bytes == b"":
         return None
+    (stored_checksum,) = CHECKSUM.unpack(checksum_bytes)
+
+    header = file.read(HEADER.size)
     if len(header) != HEADER.size:
         raise InvalidRecordError("Incomplete record header.")
 
@@ -46,6 +55,12 @@ def read_record(file: BinaryIO) -> tuple[bytes, bytes] | None:
     value = file.read(value_length)
     if len(key) != key_length or len(value) != value_length:
         raise InvalidRecordError("Incomplete record payload.")
+    
+    body = header + key + value
+    calculated_checksum = zlib.crc32(body)
+    if stored_checksum != calculated_checksum:
+        raise InvalidRecordError("Checksum mismatch; data may be corrupted.")
+    
     return key, value
 
 
