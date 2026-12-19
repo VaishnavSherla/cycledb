@@ -4,6 +4,10 @@ import zlib
 from pathlib import Path
 from typing import BinaryIO
 
+MAGIC = b"CYDB"
+FORMAT_VERSION = 1 # Checksum format version
+FILE_HEADER = struct.Struct(">4sI") # 8 bytes: magic, version
+
 HEADER = struct.Struct(">II")
 MAX_KEY_SIZE = 64 * 1024  # 64 KiB
 MAX_VALUE_SIZE = 1024 * 1024  # 1 MiB
@@ -12,6 +16,20 @@ CHECKSUM = struct.Struct(">I")  # 4 bytes
 
 class InvalidRecordError(Exception):
     """Stored bytes do not form a valid record."""
+
+class InvalidFileError(Exception):
+    """Stored bytes do not form a valid file."""
+
+def read_file_header(file: BinaryIO) -> None:
+    raw = file.read(FILE_HEADER.size)
+    if len(raw) != FILE_HEADER.size:
+        raise InvalidFileError("Incomplete file header.")
+    magic, version = FILE_HEADER.unpack(raw)
+    if magic != MAGIC:
+        raise InvalidFileError("Invalid magic bytes.")
+    if version != FORMAT_VERSION:
+        raise InvalidFileError(f"Unsupported format version: {version}.")
+
 
 def validate_key(key: bytes) -> None:
     if not isinstance(key, bytes):
@@ -39,6 +57,9 @@ def read_record(file: BinaryIO) -> tuple[bytes, bytes] | None:
     checksum_bytes = file.read(CHECKSUM.size)
     if checksum_bytes == b"":
         return None
+    if len(checksum_bytes) != CHECKSUM.size:
+        raise InvalidRecordError("Incomplete record checksum.")
+    
     (stored_checksum,) = CHECKSUM.unpack(checksum_bytes)
 
     header = file.read(HEADER.size)
@@ -68,11 +89,18 @@ class Database:
     def __init__(self, path: str | Path):
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        # Create if missing, without truncating an existing database.
-        with self.path.open("ab"):
-            pass
         self._failed = False
         self.keydir: dict[bytes, int] = {}
+
+        try:
+            if not self.path.exists():
+                with self.path.open("wb") as file:
+                    file.write(FILE_HEADER.pack(MAGIC, FORMAT_VERSION))
+                    file.flush()
+                    os.fsync(file.fileno())
+        except (OSError, InvalidFileError):
+            self._failed = True
+            raise
         self._rebuild_keydir()
 
     def _ensure_usable(self) -> None:
@@ -119,6 +147,7 @@ class Database:
     def _rebuild_keydir(self) -> None:
         rebuilt: dict[bytes, int] = {}
         with self.path.open("rb") as file:
+            read_file_header(file)
             while True:
                 offset = file.tell()
                 record = read_record(file)
@@ -137,7 +166,7 @@ def run_tests() -> None:
         db = Database(path)
 
         # Test offset zero BEFORE overwriting this key.
-        assert db.put(b"key1", b"value1") == 0
+        assert db.put(b"key1", b"value1") == FILE_HEADER.size
         assert db.get(b"key1") == b"value1"
         db.put(b"key2", b"value2")
         db.put(b"key1", b"value3")
@@ -167,7 +196,10 @@ def run_tests() -> None:
 
         # Dedicated disposable file: startup rejects a truncated record.
         broken_path = Path(directory) / "broken.db"
-        broken_path.write_bytes(encode_record(b"key", b"value")[:-1])
+        broken_path.write_bytes(
+            FILE_HEADER.pack(MAGIC, FORMAT_VERSION) +
+            encode_record(b"key", b"value")[:-1]
+        )
         try:
             Database(broken_path)
         except InvalidRecordError:

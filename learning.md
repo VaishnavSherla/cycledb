@@ -37,5 +37,14 @@
     3. fsync doesn't make writes atomic.
 
 - Checksums
-    1. For detecting data corruption
-    2. 
+    1. Detects corruption, it does not fix or prevent it.
+    2. CRC32 is calculated from record data, usually key and value, maybe header fields too.
+    3. On read, calculate again and compare with stored checksum.
+    4. Mismatch -> data may be corrupted or layout/endianness is wrong.
+
+- File header
+  1. [magic: 4 bytes][version: 4 bytes], once at file start.
+  2. Magic identifies our format; version identifies its layout.
+  3. Validate before rebuilding keydir.
+  4. First record now starts at offset 8.
+  5. Reject unsupported files; don't silently rewrite them.
