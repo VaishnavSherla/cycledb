@@ -3,6 +3,8 @@ import struct
 import zlib
 from pathlib import Path
 from typing import BinaryIO
+import errno
+import fcntl
 
 MAGIC = b"CYDB"
 FORMAT_VERSION = 1 # Checksum format version
@@ -23,26 +25,21 @@ class InvalidFileError(Exception):
 class IncompleteRecordError(InvalidRecordError):
     """Record ends before checksum, header, or payload is complete."""
 
+class DatabaseLockedError(Exception):
+    pass
+
 def fsync_directory(directory: Path) -> None:
-    # File fsync persists file bytes. The new filename lives in the directory,
-    # so POSIX also needs an fsync on the parent directory.
-    # Linux: open the directory and fsync that fd.
-    # Windows cannot open a directory with os.open(); that raises PermissionError.
-    # A real Windows flush would use CreateFile + FlushFileBuffers. Skipped here.
-    if os.name == "nt":
-        return
     fd = os.open(directory, os.O_RDONLY)
     try:
         os.fsync(fd)
     finally:
         os.close(fd)
 
-
 def backup_incomplete_tail(db_path: Path, tail: bytes) -> None:
-    # Incomplete does not prove an interrupted append. Keep the dropped bytes
-    # before truncating. The tail is at most one record, so copy that, not the DB.
+    # Incomplete does not prove an interrupted append.
+    # Keep the dropped bytes before truncating.
     backup_path = db_path.with_name(db_path.name + ".tail")
-    with backup_path.open("wb") as backup:
+    with backup_path.open("xb") as backup:
         written = backup.write(tail)
         if written != len(tail):
             raise OSError("Incomplete tail backup write.")
@@ -118,27 +115,64 @@ def read_record(file: BinaryIO) -> tuple[bytes, bytes] | None:
 
 class Database:
     def __init__(self, path: str | Path, repair_incomplete_tail: bool = False):
-        self.path = Path(path)
-        # Parent must already exist. Creating missing directories is a separate
-        # durability problem: each new directory entry would also need a sync.
+        self.path = Path(path).resolve()
+
         if not self.path.parent.is_dir():
             raise FileNotFoundError(f"Parent directory does not exist: {self.path.parent}")
+        
         self._failed = False
+        self._closed = True
         self.keydir: dict[bytes, int] = {}
         self.repair_incomplete_tail = repair_incomplete_tail
-        if not self.path.exists() or self.path.stat().st_size == 0:
-            with self.path.open("wb") as file:
-                file.write(FILE_HEADER.pack(MAGIC, FORMAT_VERSION))
-                file.flush()
+        self._lock_file = self._acquire_lock()
+
+        try:
+            try:
+                file = self.path.open("xb")
+            except FileExistsError:
+                pass
+            else:
+                with file:
+                    header = FILE_HEADER.pack(MAGIC, FORMAT_VERSION)
+                    if file.write(header) != len(header):
+                        raise OSError("Incomplete file-header write.")
+                    file.flush()
+                    os.fsync(file.fileno())
+            self._rebuild_keydir()
+            with self.path.open("rb") as file:
                 os.fsync(file.fileno())
-            # File fsync persists header bytes. Directory fsync persists the name.
             fsync_directory(self.path.parent)
-        self._rebuild_keydir()
+            self._closed = False
+        finally:
+            # If startup fails, then release the lock.
+            if self._closed:
+                self._lock_file.close()
+    
+    def _acquire_lock(self) -> BinaryIO:
+        lock_path = self.path.with_name(self.path.name + ".lock")
+        lock_file = lock_path.open("a+b")
+
+        try:
+            fcntl.flock(
+                lock_file.fileno(),
+                fcntl.LOCK_EX | fcntl.LOCK_NB
+            )
+        except OSError as error:
+            lock_file.close()
+            if error.errno in (errno.EACCES, errno.EAGAIN):
+                raise DatabaseLockedError(
+                    f"Another application instance is using this database - {self.path}"
+                ) from error
+            raise
+        return lock_file
 
     def _ensure_usable(self) -> None:
+        if self._closed:
+            raise RuntimeError("Database is closed.")
+        
         if self._failed:
             raise RuntimeError("Database is in a failed state; recovery is required.")
-
+    
     def put(self, key: bytes, value: bytes) -> int:
         self._ensure_usable()
         record = encode_record(key, value)
@@ -208,6 +242,20 @@ class Database:
                 last_good_end = file.tell()
 
         self.keydir = rebuilt
+    def close(self) -> None:
+        if self._closed:
+            return
+
+        self._closed = True
+        self._lock_file.close()
+
+
+    def __enter__(self):
+        self._ensure_usable()
+        return self
+        
+    def __exit__(self, exc_type, exc_value, traceback):
+        self.close()
 
 def run_tests() -> None:
     from tempfile import TemporaryDirectory
@@ -216,7 +264,6 @@ def run_tests() -> None:
         path = Path(directory) / "test.db"
         db = Database(path)
 
-        # Test offset zero BEFORE overwriting this key.
         assert db.put(b"key1", b"value1") == FILE_HEADER.size
         assert db.get(b"key1") == b"value1"
         db.put(b"key2", b"value2")
@@ -238,12 +285,12 @@ def run_tests() -> None:
         assert db.get(b"key1") == b"value3"
 
         # Sequential reopening only. Do not keep using both instances.
-        del db
+        db.close()
         reopened = Database(path)
         assert reopened.get(b"key1") == b"value3"
         assert reopened.get(b"empty") == b""
         assert reopened.get(b"binary") == b"a\n\x00b"
-        del reopened
+        reopened.close()
 
         # Dedicated disposable file: startup rejects a truncated record.
         broken_path = Path(directory) / "broken.db"
@@ -257,6 +304,15 @@ def run_tests() -> None:
             pass
         else:
             raise AssertionError("Truncated record should be rejected.")
+        first = Database(path)
+        try:
+            second = Database(path)
+        except DatabaseLockedError:
+            pass
+        else:
+            second.close()
+            raise AssertionError("Second open should fail.")
+        first.close()
 
     print("All tests passed.")
 

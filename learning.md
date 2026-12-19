@@ -75,3 +75,13 @@
   A normal put only appends to a file that already has a name, so syncing the file is enough.
 
   On Linux we open the parent directory and fsync that. Windows directory flush is skipped for now.
+
+- Single-writer lock
+  1. Only one instance should own an open CycleDB at a time.
+  2. Multiple instances have separate keydirs. Concurrent writes can leave indexes stale or corrupt the log, so locking only during writes isn’t enough.
+  3. Why a separate lock file instead of `flock()` on `cycle.db`?
+     * Rotation n compaction may replace data files. A separate lock file gives us one stable ownership target.
+     * Same `flock()`, just applied to a file that stays unchanged while data files come n go.
+  4. The OS holds the actual lock. The `.lock` file existing doesn’t mean it’s locked.
+  5. Hold the lock until `close()`. Don’t delete or replace the lock file.
+
