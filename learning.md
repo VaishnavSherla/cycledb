@@ -85,3 +85,9 @@
   4. The OS holds the actual lock. The `.lock` file existing doesn’t mean it’s locked.
   5. Hold the lock until `close()`. Don’t delete or replace the lock file.
 
+- Delete using tombstones
+  1. Removing keydir entry alone doesn't persist deletion.
+  2. Append DELETE record, sync, then remove from keydir.
+  3. Replay PUT -> set offset; DELETE -> remove key.
+  4. Empty value isn't deletion; operation field distinguishes them.
+  5. Old bytes stay until compaction.

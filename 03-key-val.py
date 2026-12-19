@@ -7,14 +7,17 @@ import errno
 import fcntl
 
 MAGIC = b"CYDB"
-FORMAT_VERSION = 1 # Checksum format version
+FORMAT_VERSION = 2 # Checksum format version
 FILE_HEADER = struct.Struct(">4sI") # 8 bytes: magic, version
 
-HEADER = struct.Struct(">II")
+HEADER = struct.Struct(">BII")
 MAX_KEY_SIZE = 64 * 1024  # 64 KiB
 MAX_VALUE_SIZE = 1024 * 1024  # 1 MiB
 CHECKSUM = struct.Struct(">I")  # 4 bytes
-# [CHECKSUM][HEADER(KEY LENGTH, VALUE LENGTH)][KEY][VALUE]
+# [CHECKSUM][HEADER(1 Byte, KEY LENGTH, VALUE LENGTH)][KEY][VALUE]
+
+PUT = 1
+DELETE = 2
 
 class InvalidRecordError(Exception):
     """Stored bytes do not form a valid record."""
@@ -71,15 +74,20 @@ def validate_value(value: bytes) -> None:
     if len(value) > MAX_VALUE_SIZE:
         raise ValueError(f"Value must not exceed {MAX_VALUE_SIZE} bytes.")
 
-def encode_record(key: bytes, value: bytes) -> bytes:
+def encode_record(key: bytes, value: bytes, operation: int) -> bytes:
     validate_key(key)
     validate_value(value)
-    header = HEADER.pack(len(key), len(value))
+    if operation not in (PUT, DELETE):
+        raise ValueError("Unknown operation.")
+    if operation == DELETE and value != b"":
+        raise ValueError("DELETE records must have an empty value")
+    
+    header = HEADER.pack(operation, len(key), len(value))
     body = header + key + value
     checksum = zlib.crc32(body)
     return CHECKSUM.pack(checksum) + body
 
-def read_record(file: BinaryIO) -> tuple[bytes, bytes] | None:
+def read_record(file: BinaryIO) -> tuple[int, bytes, bytes] | None:
     # Intended for blocking, buffered regular files.
     offset = file.tell()
     checksum_bytes = file.read(CHECKSUM.size)
@@ -94,23 +102,27 @@ def read_record(file: BinaryIO) -> tuple[bytes, bytes] | None:
     if len(header) != HEADER.size:
         raise IncompleteRecordError(f"Incomplete record header at offset {offset}.")
 
-    key_length, value_length = HEADER.unpack(header)
+    operation, key_length, value_length = HEADER.unpack(header)
+    
+    if operation not in (PUT, DELETE):
+        raise InvalidRecordError("Unknown Operation")
     if not 1 <= key_length <= MAX_KEY_SIZE:
         raise InvalidRecordError(f"Stored key length is out of bounds at offset {offset}.")
     if value_length > MAX_VALUE_SIZE:
         raise InvalidRecordError(f"Stored value length is out of bounds at offset {offset}.")
-
+    if operation == DELETE and value_length != 0:
+        raise InvalidRecordError(f"DELETE has a value at offset {offset}")
     key = file.read(key_length)
     value = file.read(value_length)
     if len(key) != key_length or len(value) != value_length:
         raise IncompleteRecordError(f"Incomplete record payload at offset {offset}.")
     
     body = header + key + value
-    calculated_checksum = zlib.crc32(body)
-    if stored_checksum != calculated_checksum:
+
+    if zlib.crc32(body) != stored_checksum:
         raise InvalidRecordError(f"Checksum mismatch at offset {offset}; data may be corrupted.")
     
-    return key, value
+    return operation, key, value
 
 
 class Database:
@@ -172,10 +184,8 @@ class Database:
         
         if self._failed:
             raise RuntimeError("Database is in a failed state; recovery is required.")
-    
-    def put(self, key: bytes, value: bytes) -> int:
-        self._ensure_usable()
-        record = encode_record(key, value)
+
+    def _append_record(self, record: bytes) -> int:
         try:
             with self.path.open("r+b") as file:
                 file.seek(0, os.SEEK_END)
@@ -189,9 +199,21 @@ class Database:
             self._failed = True
             raise
 
+        return offset
+    
+    def put(self, key: bytes, value: bytes) -> int:
+        self._ensure_usable()
+        record = encode_record(key, value, PUT)
+        offset = self._append_record(record)
         self.keydir[key] = offset
         return offset
 
+    def delete(self, key: bytes) -> None:
+        self._ensure_usable()
+        record = encode_record(key, b"", DELETE)
+        self._append_record(record)
+        self.keydir.pop(key, None)
+    
     def get(self, key: bytes) -> bytes | None:
         self._ensure_usable()
         validate_key(key)
@@ -208,7 +230,11 @@ class Database:
             raise
         if record is None:
             raise InvalidRecordError(f"Keydir points to EOF at offset {offset}.")
-        stored_key, value = record
+        operation, stored_key, value = record
+        if operation != PUT:
+            raise InvalidRecordError(
+                f"Keydir points to a non-PUT record at offset {offset}."
+            )
         if stored_key != key:
             raise InvalidRecordError(f"Key mismatch at offset {offset}.")
         return value
@@ -237,11 +263,15 @@ class Database:
 
                 if record is None:
                     break
-                key, _ = record
-                rebuilt[key] = last_good_end
+                operation, key, _ = record
+                if operation == PUT:
+                    rebuilt[key] = last_good_end
+                else:
+                    rebuilt.pop(key, None)
                 last_good_end = file.tell()
 
         self.keydir = rebuilt
+
     def close(self) -> None:
         if self._closed:
             return
@@ -296,7 +326,7 @@ def run_tests() -> None:
         broken_path = Path(directory) / "broken.db"
         broken_path.write_bytes(
             FILE_HEADER.pack(MAGIC, FORMAT_VERSION) +
-            encode_record(b"key", b"value")[:-1]
+            encode_record(b"key", b"value", PUT)[:-1]
         )
         try:
             Database(broken_path)
