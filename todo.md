@@ -14,8 +14,8 @@
   1. write -> flush -> fsync -> close -> update keydir.
   2. Stop using instance after write I/O failure.
 - [x] Checksums to detect corrupted records
-- [ ] File header with magic bytes n format version
-- [ ] Crash recovery
+- [x] File header with magic bytes n format version
+- [x] Crash recovery
   1. Define incomplete-tail recovery policy.
   2. Don't silently discard corrupted records.
   3. Directory sync for durable file creation.

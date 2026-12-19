@@ -20,6 +20,22 @@ class InvalidRecordError(Exception):
 class InvalidFileError(Exception):
     """Stored bytes do not form a valid file."""
 
+class IncompleteRecordError(InvalidRecordError):
+    """Record ends before checksum, header, or payload is complete."""
+
+def fsync_directory(directory: Path) -> None:
+    # File fsync persists file bytes. The new filename lives in the directory,
+    # so POSIX also needs an fsync on the parent directory.
+    # Windows cannot open a directory with os.open(); that raises PermissionError.
+    # A real Windows flush would use CreateFile + FlushFileBuffers. Skipped here.
+    if os.name == "nt":
+        return
+    fd = os.open(directory, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
 def read_file_header(file: BinaryIO) -> None:
     raw = file.read(FILE_HEADER.size)
     if len(raw) != FILE_HEADER.size:
@@ -54,53 +70,51 @@ def encode_record(key: bytes, value: bytes) -> bytes:
 
 def read_record(file: BinaryIO) -> tuple[bytes, bytes] | None:
     # Intended for blocking, buffered regular files.
+    offset = file.tell()
     checksum_bytes = file.read(CHECKSUM.size)
     if checksum_bytes == b"":
         return None
     if len(checksum_bytes) != CHECKSUM.size:
-        raise InvalidRecordError("Incomplete record checksum.")
+        raise IncompleteRecordError(f"Incomplete record checksum at offset {offset}.")
     
     (stored_checksum,) = CHECKSUM.unpack(checksum_bytes)
 
     header = file.read(HEADER.size)
     if len(header) != HEADER.size:
-        raise InvalidRecordError("Incomplete record header.")
+        raise IncompleteRecordError(f"Incomplete record header at offset {offset}.")
 
     key_length, value_length = HEADER.unpack(header)
     if not 1 <= key_length <= MAX_KEY_SIZE:
-        raise InvalidRecordError("Stored key length is out of bounds.")
+        raise InvalidRecordError(f"Stored key length is out of bounds at offset {offset}.")
     if value_length > MAX_VALUE_SIZE:
-        raise InvalidRecordError("Stored value length is out of bounds.")
+        raise InvalidRecordError(f"Stored value length is out of bounds at offset {offset}.")
 
     key = file.read(key_length)
     value = file.read(value_length)
     if len(key) != key_length or len(value) != value_length:
-        raise InvalidRecordError("Incomplete record payload.")
+        raise IncompleteRecordError(f"Incomplete record payload at offset {offset}.")
     
     body = header + key + value
     calculated_checksum = zlib.crc32(body)
     if stored_checksum != calculated_checksum:
-        raise InvalidRecordError("Checksum mismatch; data may be corrupted.")
+        raise InvalidRecordError(f"Checksum mismatch at offset {offset}; data may be corrupted.")
     
     return key, value
 
 
 class Database:
-    def __init__(self, path: str | Path):
+    def __init__(self, path: str | Path, repair_incomplete_tail: bool = False):
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._failed = False
         self.keydir: dict[bytes, int] = {}
-
-        try:
-            if not self.path.exists():
-                with self.path.open("wb") as file:
-                    file.write(FILE_HEADER.pack(MAGIC, FORMAT_VERSION))
-                    file.flush()
-                    os.fsync(file.fileno())
-        except (OSError, InvalidFileError):
-            self._failed = True
-            raise
+        self.repair_incomplete_tail = repair_incomplete_tail
+        if not self.path.exists() or self.path.stat().st_size == 0:
+            with self.path.open("wb") as file:
+                file.write(FILE_HEADER.pack(MAGIC, FORMAT_VERSION))
+                file.flush()
+                os.fsync(file.fileno())
+            fsync_directory(self.path.parent)
         self._rebuild_keydir()
 
     def _ensure_usable(self) -> None:
@@ -109,10 +123,10 @@ class Database:
 
     def put(self, key: bytes, value: bytes) -> int:
         self._ensure_usable()
-        # Invalid caller input must not poison the database.
         record = encode_record(key, value)
         try:
-            with self.path.open("ab") as file:
+            with self.path.open("r+b") as file:
+                file.seek(0, os.SEEK_END)
                 offset = file.tell()
                 written = file.write(record)
                 if written != len(record):
@@ -122,8 +136,7 @@ class Database:
         except OSError:
             self._failed = True
             raise
-        
-        # Publish only after write, flush, sync, and close succeed.
+
         self.keydir[key] = offset
         return offset
 
@@ -134,9 +147,13 @@ class Database:
         if offset is None:
             return None
 
-        with self.path.open("rb") as file:
-            file.seek(offset)
-            record = read_record(file)
+        try:
+            with self.path.open("rb") as file:
+                file.seek(offset)
+                record = read_record(file)
+        except OSError:
+            self._failed = True
+            raise
         if record is None:
             raise InvalidRecordError(f"Keydir points to EOF at offset {offset}.")
         stored_key, value = record
@@ -146,17 +163,29 @@ class Database:
 
     def _rebuild_keydir(self) -> None:
         rebuilt: dict[bytes, int] = {}
-        with self.path.open("rb") as file:
+        mode = "r+b" if self.repair_incomplete_tail else "rb"
+
+        with self.path.open(mode) as file:
             read_file_header(file)
             while True:
                 offset = file.tell()
-                record = read_record(file)
+                try:
+                    record = read_record(file)
+                except IncompleteRecordError:
+                    if not self.repair_incomplete_tail:
+                        raise
+                    file.seek(offset)
+                    file.truncate()
+                    file.flush()
+                    os.fsync(file.fileno())
+                    break
+                
                 if record is None:
                     break
                 key, _ = record
                 rebuilt[key] = offset
-        self.keydir = rebuilt
 
+        self.keydir = rebuilt
 
 def run_tests() -> None:
     from tempfile import TemporaryDirectory
