@@ -1,16 +1,32 @@
 # CycleDB - Disk Based Key Value Store!
 
-- [x] Naive store and get data
-    1. Append only log
-    2. Read entire file - even for missing records
-    3. Freq updates would increase log size.
-
-- [x] Introduce an in-memory index (key -> file offset)
-
-- [ ] Use checksum to detect corrupted records
-
-- [ ] TTL (Lazy expiration for now, background thread later if needed)
-
-- [ ] Crash recovery (Rebuild in-memory index by replaying the log)
-
-- [ ] Log compaction (Remove stale records and reclaim disk space)
+- [x] Naive put n get
+  1. Append-only log.
+  2. Initially scanned entire file, even for missing keys.
+  3. Frequent updates increase log size.
+- [x] Length-prefixed key-value records
+  1. [key len: 4 bytes][value len: 4 bytes][key][value].
+  2. Validate lengths n reject incomplete records.
+- [x] In-memory index (key -> latest record offset)
+  1. Rebuild by replaying log on startup.
+  2. Seek directly to record for get.
+- [x] Sync writes before updating index
+  1. write -> flush -> fsync -> close -> update keydir.
+  2. Stop using instance after write I/O failure.
+- [ ] Checksums to detect corrupted records
+- [ ] File header with magic bytes n format version
+- [ ] Crash recovery
+  1. Define incomplete-tail recovery policy.
+  2. Don't silently discard corrupted records.
+  3. Directory sync for durable file creation.
+- [ ] Single-writer locking
+- [ ] Delete using tombstones
+- [ ] TTL
+  1. Lazy expiration first.
+  2. Background cleanup later if needed.
+- [ ] Log rotation into multiple files
+- [ ] Log compaction
+  1. Remove stale records n reclaim disk space.
+  2. Safely handle tombstones n expired records.
+  3. Publish compacted files crash-safely.
+- [ ] Failure-injection n crash-recovery tests

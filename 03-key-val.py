@@ -1,119 +1,167 @@
+import os
 import struct
 from pathlib import Path
+from typing import BinaryIO
 
-# What we will store? [key length, value length, key, value]
-
-HEADER = struct.Struct('>II')
-MAX_KEY_SIZE = 64 * 1024  # 64 KB
-MAX_VALUE_SIZE = 1024 * 1024  # 1 MB
+HEADER = struct.Struct(">II")
+MAX_KEY_SIZE = 64 * 1024  # 64 KiB
+MAX_VALUE_SIZE = 1024 * 1024  # 1 MiB
 
 class InvalidRecordError(Exception):
-    pass
+    """Stored bytes do not form a valid record."""
 
-def validate_key(key: bytes):
+def validate_key(key: bytes) -> None:
     if not isinstance(key, bytes):
-        raise InvalidRecordError("Key must be bytes.")
-    if not (1 <= len(key) <= MAX_KEY_SIZE):
-        raise InvalidRecordError(f"Key length {len(key)} is out of bounds (1-{MAX_KEY_SIZE}).")
+        raise TypeError("Key must be bytes.")
+    if not 1 <= len(key) <= MAX_KEY_SIZE:
+        raise ValueError(f"Key length must be between 1 and {MAX_KEY_SIZE} bytes.")
 
-def validate_value(value: bytes):
+
+def validate_value(value: bytes) -> None:
     if not isinstance(value, bytes):
-        raise InvalidRecordError("Value must be bytes.")
+        raise TypeError("Value must be bytes.")
     if len(value) > MAX_VALUE_SIZE:
-        raise InvalidRecordError(f"Value length {len(value)} exceeds maximum allowed length of {MAX_VALUE_SIZE}.")
+        raise ValueError(f"Value must not exceed {MAX_VALUE_SIZE} bytes.")
 
 def encode_record(key: bytes, value: bytes) -> bytes:
     validate_key(key)
     validate_value(value)
+    return HEADER.pack(len(key), len(value)) + key + value
 
-    key_length = len(key)
-    value_length = len(value)
-
-    header = HEADER.pack(key_length, value_length)
-    return header + key + value
-
-def decode_record(file) -> tuple[bytes, bytes] | None:
+def read_record(file: BinaryIO) -> tuple[bytes, bytes] | None:
+    # Intended for blocking, buffered regular files.
     header = file.read(HEADER.size)
     if header == b"":
-        return None # EOF
+        return None
     if len(header) != HEADER.size:
-        raise InvalidRecordError("Incomplete header read from file.")
-    key_length, value_length = HEADER.unpack(header)
-    if not (1 <= key_length <= MAX_KEY_SIZE):
-        raise InvalidRecordError(f"Key length {key_length} is out of bounds (1-{MAX_KEY_SIZE}).")
-    if value_length > MAX_VALUE_SIZE:
-        raise InvalidRecordError(f"Value length {value_length} exceeds maximum allowed length of {MAX_VALUE_SIZE}.")
-    
-    key = file.read(key_length) # cursor now after length
-    value = file.read(value_length)
+        raise InvalidRecordError("Incomplete record header.")
 
+    key_length, value_length = HEADER.unpack(header)
+    if not 1 <= key_length <= MAX_KEY_SIZE:
+        raise InvalidRecordError("Stored key length is out of bounds.")
+    if value_length > MAX_VALUE_SIZE:
+        raise InvalidRecordError("Stored value length is out of bounds.")
+
+    key = file.read(key_length)
+    value = file.read(value_length)
     if len(key) != key_length or len(value) != value_length:
-        raise InvalidRecordError("Incomplete record read from file.")
-    
+        raise InvalidRecordError("Incomplete record payload.")
     return key, value
 
 
 class Database:
-    def __init__(self, path: str):
+    def __init__(self, path: str | Path):
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.path.touch(exist_ok=True)
-        self.keydir : dict[bytes, int] = {}
+        # Create if missing, without truncating an existing database.
+        with self.path.open("ab"):
+            pass
+        self._failed = False
+        self.keydir: dict[bytes, int] = {}
         self._rebuild_keydir()
-    
+
+    def _ensure_usable(self) -> None:
+        if self._failed:
+            raise RuntimeError("Database is in a failed state; recovery is required.")
+
     def put(self, key: bytes, value: bytes) -> int:
+        self._ensure_usable()
+        # Invalid caller input must not poison the database.
         record = encode_record(key, value)
-        with self.path.open('ab') as f:
-            offset = f.tell()
-            written = f.write(record)
-            if written != len(record):
-                raise IOError("Failed to write the complete record to the file.")
-        # closing the file could raise error sometimes,
-        # so update the keydir after closing the file
+        try:
+            with self.path.open("ab") as file:
+                offset = file.tell()
+                written = file.write(record)
+                if written != len(record):
+                    raise OSError("Incomplete record write.")
+                file.flush()
+                os.fsync(file.fileno())
+        except OSError:
+            self._failed = True
+            raise
+        
+        # Publish only after write, flush, sync, and close succeed.
         self.keydir[key] = offset
-        return self.keydir[key]
-    
+        return offset
+
     def get(self, key: bytes) -> bytes | None:
+        self._ensure_usable()
         validate_key(key)
         offset = self.keydir.get(key)
         if offset is None:
             return None
-        
-        with self.path.open('rb') as f:
-            f.seek(offset)
-            record = decode_record(f)
-            if record is None:
-                raise InvalidRecordError(f"KeyDir points to EOF at offset {offset}, which is invalid.")
-            
-            stored_key, stored_value = record
-            if stored_key != key:
-                raise InvalidRecordError("Key mismatch in stored record.")
-            return stored_value
-    
-    def _rebuild_keydir(self):
-        self.keydir.clear()
-        with self.path.open('rb') as f:
+
+        with self.path.open("rb") as file:
+            file.seek(offset)
+            record = read_record(file)
+        if record is None:
+            raise InvalidRecordError(f"Keydir points to EOF at offset {offset}.")
+        stored_key, value = record
+        if stored_key != key:
+            raise InvalidRecordError(f"Key mismatch at offset {offset}.")
+        return value
+
+    def _rebuild_keydir(self) -> None:
+        rebuilt: dict[bytes, int] = {}
+        with self.path.open("rb") as file:
             while True:
-                offset = f.tell()
-                record = decode_record(f)
+                offset = file.tell()
+                record = read_record(file)
                 if record is None:
                     break
                 key, _ = record
-                self.keydir[key] = offset
+                rebuilt[key] = offset
+        self.keydir = rebuilt
 
-from tempfile import TemporaryDirectory
 
-with TemporaryDirectory() as tmpdir:
-    path = Path(tmpdir) / "test.db"
-    db = Database(path)
-    db.put(b"key1", b"value1")
-    db.put(b"key2", b"value2")
-    db.put(b"key1", b"value3") 
+def run_tests() -> None:
+    from tempfile import TemporaryDirectory
 
-    assert db.get(b"key1") == b"value3"
-    assert db.get(b"key2") == b"value2"
-    assert db.get(b"missing") is None
-    
-    reopened = Database(path)
-    assert reopened.get(b"key1") == b"value3"
+    with TemporaryDirectory() as directory:
+        path = Path(directory) / "test.db"
+        db = Database(path)
+
+        # Test offset zero BEFORE overwriting this key.
+        assert db.put(b"key1", b"value1") == 0
+        assert db.get(b"key1") == b"value1"
+        db.put(b"key2", b"value2")
+        db.put(b"key1", b"value3")
+        db.put(b"empty", b"")
+        db.put(b"binary", b"a\n\x00b")
+        assert db.get(b"key1") == b"value3"
+        assert db.get(b"key2") == b"value2"
+        assert db.get(b"empty") == b""
+        assert db.get(b"binary") == b"a\n\x00b"
+        assert db.get(b"missing") is None
+
+        try:
+            db.put(b"", b"invalid")
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("Empty key should be rejected.")
+        assert db.get(b"key1") == b"value3"
+
+        # Sequential reopening only. Do not keep using both instances.
+        del db
+        reopened = Database(path)
+        assert reopened.get(b"key1") == b"value3"
+        assert reopened.get(b"empty") == b""
+        assert reopened.get(b"binary") == b"a\n\x00b"
+        del reopened
+
+        # Dedicated disposable file: startup rejects a truncated record.
+        broken_path = Path(directory) / "broken.db"
+        broken_path.write_bytes(encode_record(b"key", b"value")[:-1])
+        try:
+            Database(broken_path)
+        except InvalidRecordError:
+            pass
+        else:
+            raise AssertionError("Truncated record should be rejected.")
+
     print("All tests passed.")
+
+
+if __name__ == "__main__":
+    run_tests()
