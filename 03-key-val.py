@@ -26,6 +26,7 @@ class IncompleteRecordError(InvalidRecordError):
 def fsync_directory(directory: Path) -> None:
     # File fsync persists file bytes. The new filename lives in the directory,
     # so POSIX also needs an fsync on the parent directory.
+    # Linux: open the directory and fsync that fd.
     # Windows cannot open a directory with os.open(); that raises PermissionError.
     # A real Windows flush would use CreateFile + FlushFileBuffers. Skipped here.
     if os.name == "nt":
@@ -35,6 +36,19 @@ def fsync_directory(directory: Path) -> None:
         os.fsync(fd)
     finally:
         os.close(fd)
+
+
+def backup_incomplete_tail(db_path: Path, tail: bytes) -> None:
+    # Incomplete does not prove an interrupted append. Keep the dropped bytes
+    # before truncating. The tail is at most one record, so copy that, not the DB.
+    backup_path = db_path.with_name(db_path.name + ".tail")
+    with backup_path.open("wb") as backup:
+        written = backup.write(tail)
+        if written != len(tail):
+            raise OSError("Incomplete tail backup write.")
+        backup.flush()
+        os.fsync(backup.fileno())
+    fsync_directory(backup_path.parent)
 
 def read_file_header(file: BinaryIO) -> None:
     raw = file.read(FILE_HEADER.size)
@@ -105,7 +119,10 @@ def read_record(file: BinaryIO) -> tuple[bytes, bytes] | None:
 class Database:
     def __init__(self, path: str | Path, repair_incomplete_tail: bool = False):
         self.path = Path(path)
-        self.path.parent.mkdir(parents=True, exist_ok=True)
+        # Parent must already exist. Creating missing directories is a separate
+        # durability problem: each new directory entry would also need a sync.
+        if not self.path.parent.is_dir():
+            raise FileNotFoundError(f"Parent directory does not exist: {self.path.parent}")
         self._failed = False
         self.keydir: dict[bytes, int] = {}
         self.repair_incomplete_tail = repair_incomplete_tail
@@ -114,6 +131,7 @@ class Database:
                 file.write(FILE_HEADER.pack(MAGIC, FORMAT_VERSION))
                 file.flush()
                 os.fsync(file.fileno())
+            # File fsync persists header bytes. Directory fsync persists the name.
             fsync_directory(self.path.parent)
         self._rebuild_keydir()
 
@@ -167,23 +185,27 @@ class Database:
 
         with self.path.open(mode) as file:
             read_file_header(file)
+            last_good_end = file.tell()
             while True:
-                offset = file.tell()
                 try:
                     record = read_record(file)
                 except IncompleteRecordError:
                     if not self.repair_incomplete_tail:
                         raise
-                    file.seek(offset)
+                    file.seek(last_good_end)
+                    tail = file.read()
+                    backup_incomplete_tail(self.path, tail)
+                    file.seek(last_good_end)
                     file.truncate()
                     file.flush()
                     os.fsync(file.fileno())
                     break
-                
+
                 if record is None:
                     break
                 key, _ = record
-                rebuilt[key] = offset
+                rebuilt[key] = last_good_end
+                last_good_end = file.tell()
 
         self.keydir = rebuilt
 

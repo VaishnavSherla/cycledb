@@ -18,7 +18,8 @@
 - [x] Crash recovery
   1. Define incomplete-tail recovery policy.
   2. Don't silently discard corrupted records.
-  3. Directory sync for durable file creation.
+  3. Backup incomplete tail before truncate.
+  4. Directory sync for durable file creation.
 - [ ] Single-writer locking
 - [ ] Delete using tombstones
 - [ ] TTL

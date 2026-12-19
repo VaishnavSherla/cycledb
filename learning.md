@@ -48,3 +48,30 @@
   3. Validate before rebuilding keydir.
   4. First record now starts at offset 8.
   5. Reject unsupported files; don't silently rewrite them.
+
+- Crash recovery
+  After a crash, the last put might have been cut off mid-write. So on startup we walk the file from the beginning and keep every record that is fully there and checks out. After each good record we remember where it ended. That spot is last_good_end.
+
+  If we hit the real end of the file with nothing leftover, we're done. If a record is complete but the checksum is wrong, or the lengths are nonsense, that's corruption. We stop and error. We don't chop the file.
+
+  If the file just dies in the middle of a record — half a checksum, half a header, half a value — that's an incomplete tail. By default we refuse to open it. We don't assume those leftover bytes are junk.
+
+  Repair is opt-in. If we do repair, we first save the leftover bytes, then cut the file back to last_good_end, then flush and fsync so the shorter file is actually on disk.
+
+- Incomplete-tail backup
+  A short last record does not prove the write was interrupted. The disk could also have lost the end of a record that used to be complete. Once we truncate, those leftover bytes are gone, so we copy them first into `<db>.tail`.
+
+  We only copy the tail, not the whole DB. Repair never touches anything before last_good_end, and the leftover piece is at most one record, so this stays cheap even if the file is huge.
+
+  Save the tail, flush it, fsync it, then fsync the parent directory so the backup file actually exists after a crash. Only after that do we truncate the DB. If saving the tail fails, we leave the original file alone.
+
+- Directory sync
+  The bytes in a file and the filename in the folder are stored separately. fsync on the file pushes the bytes to disk. It does not promise the name is saved too.
+
+  So when we create a new DB file we write the header, flush, fsync the file, then fsync the parent directory. Otherwise a crash can leave the header on disk with no filename, or a filename pointing at missing data.
+
+  For now the parent folder has to already exist. Making new folders is a separate problem, because each new folder name would also need a sync.
+
+  A normal put only appends to a file that already has a name, so syncing the file is enough.
+
+  On Linux we open the parent directory and fsync that. Windows directory flush is skipped for now.
