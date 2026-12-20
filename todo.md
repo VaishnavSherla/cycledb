@@ -25,7 +25,7 @@
 - [x] TTL
   1. Lazy expiration first.
   2. Background cleanup later if needed.
-- [ ] Log rotation into multiple files
+- [x] Log rotation into multiple files
 - [ ] Log compaction
   1. Remove stale records n reclaim disk space.
   2. Safely handle tombstones n expired records.
