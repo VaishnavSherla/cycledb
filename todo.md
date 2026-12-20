@@ -20,12 +20,12 @@
   2. Don't silently discard corrupted records.
   3. Backup incomplete tail before truncate.
   4. Directory sync for durable file creation.
-- [ ] Single-writer locking
-- [ ] Delete using tombstones
-- [ ] TTL
+- [x] Single-writer locking
+- [x] Delete using tombstones
+- [x] TTL
   1. Lazy expiration first.
   2. Background cleanup later if needed.
-- [ ] Log rotation into multiple files
+- [x] Log rotation into multiple files
 - [ ] Log compaction
   1. Remove stale records n reclaim disk space.
   2. Safely handle tombstones n expired records.

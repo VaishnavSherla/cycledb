@@ -91,3 +91,15 @@
   3. Replay PUT -> set offset; DELETE -> remove key.
   4. Empty value isn't deletion; operation field distinguishes them.
   5. Old bytes stay until compaction.
+
+- TTL
+  1. Store absolute expiration timestamp; 0 -> no TTL, so it survives restart.
+  2. Lazy expiration -> check deadline during get().
+  3. Expired bytes stay until compaction.
+
+- Log rotation
+  1. Split log into numbered segments.
+  2. One active segment; older ones would become immutable.
+  3. Keydir -> key to (segment ID, offset).
+  4. Rotate before exceeding target; oversized record gets its own segment.
+  5. Replay segments oldest to newest.

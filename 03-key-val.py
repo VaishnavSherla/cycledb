@@ -1,23 +1,47 @@
 import os
+import re
 import struct
+import time
 import zlib
+from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO
 import errno
 import fcntl
 
 MAGIC = b"CYDB"
-FORMAT_VERSION = 2 # Checksum format version
+FORMAT_VERSION = 3  # TTL format version
 FILE_HEADER = struct.Struct(">4sI") # 8 bytes: magic, version
 
-HEADER = struct.Struct(">BII")
+HEADER = struct.Struct(">BIIQ")  # op, key length, value length, expires_at_ms
 MAX_KEY_SIZE = 64 * 1024  # 64 KiB
 MAX_VALUE_SIZE = 1024 * 1024  # 1 MiB
 CHECKSUM = struct.Struct(">I")  # 4 bytes
-# [CHECKSUM][HEADER(1 Byte, KEY LENGTH, VALUE LENGTH)][KEY][VALUE]
-
+# [CHECKSUM][HEADER(op, KEY LENGTH, VALUE LENGTH, EXPIRES_AT_MS)][KEY][VALUE]
+MAX_TIMESTAMP = 2**64 - 1  # unsigned 64-bit millisecond timestamp
 PUT = 1
 DELETE = 2
+DEFAULT_MAX_SEGMENT_SIZE = 64 * 1024 * 1024  # 64 MiB
+SEGMENT_NAME = re.compile(r"^(\d{8})\.log$")
+TEMP_SEGMENT_NAME = re.compile(r"^(\d{8})\.log\.tmp$")
+
+
+@dataclass(frozen=True)
+class Entry:
+    segment_id: int
+    offset: int
+
+
+def now_ms() -> int:
+    return int(time.time() * 1000)
+
+
+def is_expired(expires_at_ms: int, now: int | None = None) -> bool:
+    if expires_at_ms == 0:
+        return False
+    if now is None:
+        now = now_ms()
+    return now >= expires_at_ms
 
 class InvalidRecordError(Exception):
     """Stored bytes do not form a valid record."""
@@ -74,20 +98,26 @@ def validate_value(value: bytes) -> None:
     if len(value) > MAX_VALUE_SIZE:
         raise ValueError(f"Value must not exceed {MAX_VALUE_SIZE} bytes.")
 
-def encode_record(key: bytes, value: bytes, operation: int) -> bytes:
+def encode_record(key: bytes, value: bytes, operation: int, expires_at_ms: int = 0) -> bytes:
     validate_key(key)
     validate_value(value)
     if operation not in (PUT, DELETE):
         raise ValueError("Unknown operation.")
+    if not isinstance(expires_at_ms, int):
+        raise TypeError("Expiration must be integer")
+    if not 0 <= expires_at_ms <= MAX_TIMESTAMP:
+        raise ValueError("Expiration is out of bounds")
     if operation == DELETE and value != b"":
         raise ValueError("DELETE records must have an empty value")
+    if operation == DELETE and expires_at_ms != 0:
+        raise ValueError("DELETE records must not have an expiration")
     
-    header = HEADER.pack(operation, len(key), len(value))
+    header = HEADER.pack(operation, len(key), len(value), expires_at_ms)
     body = header + key + value
     checksum = zlib.crc32(body)
     return CHECKSUM.pack(checksum) + body
 
-def read_record(file: BinaryIO) -> tuple[int, bytes, bytes] | None:
+def read_record(file: BinaryIO) -> tuple[int, bytes, bytes, int] | None:
     # Intended for blocking, buffered regular files.
     offset = file.tell()
     checksum_bytes = file.read(CHECKSUM.size)
@@ -102,7 +132,7 @@ def read_record(file: BinaryIO) -> tuple[int, bytes, bytes] | None:
     if len(header) != HEADER.size:
         raise IncompleteRecordError(f"Incomplete record header at offset {offset}.")
 
-    operation, key_length, value_length = HEADER.unpack(header)
+    operation, key_length, value_length, expires_at_ms = HEADER.unpack(header)
     
     if operation not in (PUT, DELETE):
         raise InvalidRecordError("Unknown Operation")
@@ -112,6 +142,8 @@ def read_record(file: BinaryIO) -> tuple[int, bytes, bytes] | None:
         raise InvalidRecordError(f"Stored value length is out of bounds at offset {offset}.")
     if operation == DELETE and value_length != 0:
         raise InvalidRecordError(f"DELETE has a value at offset {offset}")
+    if operation == DELETE and expires_at_ms != 0:
+        raise InvalidRecordError(f"DELETE has an expiration at offset {offset}")
     key = file.read(key_length)
     value = file.read(value_length)
     if len(key) != key_length or len(value) != value_length:
@@ -122,43 +154,108 @@ def read_record(file: BinaryIO) -> tuple[int, bytes, bytes] | None:
     if zlib.crc32(body) != stored_checksum:
         raise InvalidRecordError(f"Checksum mismatch at offset {offset}; data may be corrupted.")
     
-    return operation, key, value
+    return operation, key, value, expires_at_ms
 
 
 class Database:
-    def __init__(self, path: str | Path, repair_incomplete_tail: bool = False):
+    def __init__(
+        self,
+        path: str | Path,
+        repair_incomplete_tail: bool = False,
+        max_segment_size: int = DEFAULT_MAX_SEGMENT_SIZE,
+    ):
         self.path = Path(path).resolve()
 
         if not self.path.parent.is_dir():
             raise FileNotFoundError(f"Parent directory does not exist: {self.path.parent}")
+        if not isinstance(max_segment_size, int) or max_segment_size <= FILE_HEADER.size:
+            raise ValueError("max_segment_size must be an integer larger than the file header.")
         
         self._failed = False
         self._closed = True
-        self.keydir: dict[bytes, int] = {}
+        self.keydir: dict[bytes, Entry] = {}
         self.repair_incomplete_tail = repair_incomplete_tail
+        self.max_segment_size = max_segment_size
+        self.active_segment_id = 1
         self._lock_file = self._acquire_lock()
 
         try:
-            try:
-                file = self.path.open("xb")
-            except FileExistsError:
-                pass
-            else:
-                with file:
-                    header = FILE_HEADER.pack(MAGIC, FORMAT_VERSION)
-                    if file.write(header) != len(header):
-                        raise OSError("Incomplete file-header write.")
-                    file.flush()
-                    os.fsync(file.fileno())
+            self._ensure_database_directory()
             self._rebuild_keydir()
-            with self.path.open("rb") as file:
+            with self._segment_path(self.active_segment_id).open("rb") as file:
                 os.fsync(file.fileno())
+            fsync_directory(self.path)
             fsync_directory(self.path.parent)
             self._closed = False
         finally:
             # If startup fails, then release the lock.
             if self._closed:
                 self._lock_file.close()
+
+    def _segment_path(self, segment_id: int) -> Path:
+        return self.path / f"{segment_id:08d}.log"
+
+    def _temp_segment_path(self, segment_id: int) -> Path:
+        return self.path / f"{segment_id:08d}.log.tmp"
+
+    def _ensure_database_directory(self) -> None:
+        created = False
+        try:
+            self.path.mkdir()
+            created = True
+        except FileExistsError:
+            if not self.path.is_dir():
+                raise InvalidFileError(f"Database path is not a directory: {self.path}")
+        if created:
+            fsync_directory(self.path.parent)
+
+        self._recover_unpublished_segments()
+        segment_ids = self._list_segment_ids()
+        if not segment_ids:
+            self._create_segment(1)
+            self.active_segment_id = 1
+        else:
+            self.active_segment_id = segment_ids[-1]
+
+    def _recover_unpublished_segments(self) -> None:
+        removed = False
+        for child in self.path.iterdir():
+            if TEMP_SEGMENT_NAME.fullmatch(child.name) is None:
+                continue
+            if not child.is_file():
+                raise InvalidFileError(f"Unexpected path in database directory: {child.name}")
+            child.unlink()
+            removed = True
+        if removed:
+            fsync_directory(self.path)
+
+    def _list_segment_ids(self) -> list[int]:
+        ids: list[int] = []
+        for child in self.path.iterdir():
+            match = SEGMENT_NAME.fullmatch(child.name)
+            if match is None or not child.is_file():
+                raise InvalidFileError(f"Unexpected path in database directory: {child.name}")
+            ids.append(int(match.group(1)))
+        ids.sort()
+        if ids and ids != list(range(1, len(ids) + 1)):
+            raise InvalidFileError("Segment ids must be contiguous and start at 1.")
+        return ids
+
+    def _create_segment(self, segment_id: int) -> None:
+        path = self._segment_path(segment_id)
+        tmp_path = self._temp_segment_path(segment_id)
+        if path.exists():
+            raise InvalidFileError(f"Segment already exists: {path.name}")
+        with tmp_path.open("xb") as file:
+            header = FILE_HEADER.pack(MAGIC, FORMAT_VERSION)
+            if file.write(header) != len(header):
+                raise OSError("Incomplete file-header write.")
+            file.flush()
+            os.fsync(file.fileno())
+        if path.exists():
+            raise InvalidFileError(f"Segment already exists: {path.name}")
+        os.rename(tmp_path, path)
+        fsync_directory(self.path)
     
     def _acquire_lock(self) -> BinaryIO:
         lock_path = self.path.with_name(self.path.name + ".lock")
@@ -185,9 +282,29 @@ class Database:
         if self._failed:
             raise RuntimeError("Database is in a failed state; recovery is required.")
 
-    def _append_record(self, record: bytes) -> int:
+    def _maybe_rotate(self, record_size: int) -> None:
+        active_path = self._segment_path(self.active_segment_id)
+        size = active_path.stat().st_size
+
+        has_records = size > FILE_HEADER.size
+        would_exceed = size + record_size > self.max_segment_size
+
+        if not has_records or not would_exceed:
+            return
+
+        next_id = self.active_segment_id + 1
         try:
-            with self.path.open("r+b") as file:
+            self._create_segment(next_id)
+        except (OSError, InvalidFileError):
+            # Publication may have left a temp or renamed segment on disk.
+            self._failed = True
+            raise
+        self.active_segment_id = next_id
+
+    def _append_record(self, record: bytes) -> Entry:
+        try:
+            self._maybe_rotate(len(record))
+            with self._segment_path(self.active_segment_id).open("r+b") as file:
                 file.seek(0, os.SEEK_END)
                 offset = file.tell()
                 written = file.write(record)
@@ -195,18 +312,27 @@ class Database:
                     raise OSError("Incomplete record write.")
                 file.flush()
                 os.fsync(file.fileno())
-        except OSError:
+        except (OSError, InvalidFileError):
             self._failed = True
             raise
 
-        return offset
+        return Entry(self.active_segment_id, offset)
     
-    def put(self, key: bytes, value: bytes) -> int:
+    def put(self, key: bytes, value: bytes, ttl_ms: int | None = None) -> int:
         self._ensure_usable()
-        record = encode_record(key, value, PUT)
-        offset = self._append_record(record)
-        self.keydir[key] = offset
-        return offset
+        expires_at_ms = 0
+        if ttl_ms is not None:
+            if not isinstance(ttl_ms, int):
+                raise TypeError("TTL must be an integer.")
+            if ttl_ms < 0:
+                raise ValueError("TTL must not be negative.")
+            expires_at_ms = now_ms() + ttl_ms
+            if expires_at_ms > MAX_TIMESTAMP:
+                raise ValueError("Expiration is out of bounds")
+        record = encode_record(key, value, PUT, expires_at_ms)
+        entry = self._append_record(record)
+        self.keydir[key] = entry
+        return entry.offset
 
     def delete(self, key: bytes) -> None:
         self._ensure_usable()
@@ -217,40 +343,66 @@ class Database:
     def get(self, key: bytes) -> bytes | None:
         self._ensure_usable()
         validate_key(key)
-        offset = self.keydir.get(key)
-        if offset is None:
+        entry = self.keydir.get(key)
+        if entry is None:
             return None
 
         try:
-            with self.path.open("rb") as file:
-                file.seek(offset)
+            with self._segment_path(entry.segment_id).open("rb") as file:
+                file.seek(entry.offset)
                 record = read_record(file)
         except OSError:
             self._failed = True
             raise
         if record is None:
-            raise InvalidRecordError(f"Keydir points to EOF at offset {offset}.")
-        operation, stored_key, value = record
+            raise InvalidRecordError(
+                f"Keydir points to EOF in segment {entry.segment_id} at offset {entry.offset}."
+            )
+        operation, stored_key, value, expires_at_ms = record
         if operation != PUT:
             raise InvalidRecordError(
-                f"Keydir points to a non-PUT record at offset {offset}."
+                f"Keydir points to a non-PUT record in segment {entry.segment_id} at offset {entry.offset}."
             )
         if stored_key != key:
-            raise InvalidRecordError(f"Key mismatch at offset {offset}.")
+            raise InvalidRecordError(
+                f"Key mismatch in segment {entry.segment_id} at offset {entry.offset}."
+            )
+        if is_expired(expires_at_ms):
+            self.keydir.pop(key, None)
+            return None
         return value
 
     def _rebuild_keydir(self) -> None:
-        rebuilt: dict[bytes, int] = {}
-        mode = "r+b" if self.repair_incomplete_tail else "rb"
+        rebuilt: dict[bytes, Entry] = {}
+        replay_now_ms = now_ms()
+        segment_ids = self._list_segment_ids()
+        if not segment_ids:
+            raise InvalidFileError("Database directory has no segments.")
 
-        with self.path.open(mode) as file:
+        for index, segment_id in enumerate(segment_ids):
+            is_newest = index == len(segment_ids) - 1
+            repair = self.repair_incomplete_tail and is_newest
+            self._replay_segment(segment_id, rebuilt, replay_now_ms, repair)
+
+        self.active_segment_id = segment_ids[-1]
+        self.keydir = rebuilt
+
+    def _replay_segment(
+        self,
+        segment_id: int,
+        rebuilt: dict[bytes, Entry],
+        replay_now_ms: int,
+        repair: bool,
+    ) -> None:
+        mode = "r+b" if repair else "rb"
+        with self._segment_path(segment_id).open(mode) as file:
             read_file_header(file)
             last_good_end = file.tell()
             while True:
                 try:
                     record = read_record(file)
                 except IncompleteRecordError:
-                    if not self.repair_incomplete_tail:
+                    if not repair:
                         raise
                     file.seek(last_good_end)
                     tail = file.read()
@@ -263,14 +415,15 @@ class Database:
 
                 if record is None:
                     break
-                operation, key, _ = record
+                operation, key, _, expires_at_ms = record
                 if operation == PUT:
-                    rebuilt[key] = last_good_end
+                    if is_expired(expires_at_ms, replay_now_ms):
+                        rebuilt.pop(key, None)
+                    else:
+                        rebuilt[key] = Entry(segment_id, last_good_end)
                 else:
                     rebuilt.pop(key, None)
                 last_good_end = file.tell()
-
-        self.keydir = rebuilt
 
     def close(self) -> None:
         if self._closed:
@@ -322,9 +475,10 @@ def run_tests() -> None:
         assert reopened.get(b"binary") == b"a\n\x00b"
         reopened.close()
 
-        # Dedicated disposable file: startup rejects a truncated record.
+        # Dedicated disposable directory: startup rejects a truncated record.
         broken_path = Path(directory) / "broken.db"
-        broken_path.write_bytes(
+        broken_path.mkdir()
+        (broken_path / "00000001.log").write_bytes(
             FILE_HEADER.pack(MAGIC, FORMAT_VERSION) +
             encode_record(b"key", b"value", PUT)[:-1]
         )
@@ -343,6 +497,66 @@ def run_tests() -> None:
             second.close()
             raise AssertionError("Second open should fail.")
         first.close()
+
+        ttl_path = Path(directory) / "ttl.db"
+        ttl_db = Database(ttl_path)
+        ttl_db.put(b"ttl-key", b"ttl-val", ttl_ms=20)
+        assert ttl_db.get(b"ttl-key") == b"ttl-val"
+        time.sleep(0.05) # 50 ms
+        assert ttl_db.get(b"ttl-key") is None
+        ttl_db.close()
+
+        rotate_path = Path(directory) / "rotate.db"
+        rotate_db = Database(rotate_path, max_segment_size=64)
+        rotate_db.put(b"rot-a", b"value-a")
+        rotate_db.put(b"rot-b", b"value-b")
+        rotate_db.put(b"rot-c", b"value-c")
+        assert rotate_db.get(b"rot-a") == b"value-a"
+        assert rotate_db.get(b"rot-b") == b"value-b"
+        assert rotate_db.get(b"rot-c") == b"value-c"
+        assert rotate_db.active_segment_id > 1
+        rotate_db.close()
+        rotate_reopened = Database(rotate_path, max_segment_size=64)
+        assert rotate_reopened.get(b"rot-a") == b"value-a"
+        assert rotate_reopened.get(b"rot-b") == b"value-b"
+        assert rotate_reopened.get(b"rot-c") == b"value-c"
+        rotate_reopened.close()
+
+        leftover_path = Path(directory) / "leftover.db"
+        leftover_db = Database(leftover_path)
+        leftover_db.put(b"keep", b"value")
+        leftover_db.close()
+        (leftover_path / "00000002.log.tmp").write_bytes(b"CY")
+        leftover_reopened = Database(leftover_path)
+        assert leftover_reopened.get(b"keep") == b"value"
+        assert not (leftover_path / "00000002.log.tmp").exists()
+        leftover_reopened.close()
+
+        fail_path = Path(directory) / "publish-fail.db"
+        fail_db = Database(fail_path, max_segment_size=64)
+        fail_db.put(b"rot-a", b"value-a")
+        original_rename = os.rename
+
+        def fail_rename(src, dst):
+            raise OSError("segment publication failed")
+
+        os.rename = fail_rename
+        try:
+            try:
+                fail_db.put(b"rot-b", b"value-b")
+            except OSError:
+                pass
+            else:
+                raise AssertionError("Failed publication should surface.")
+            try:
+                fail_db.get(b"rot-a")
+            except RuntimeError:
+                pass
+            else:
+                raise AssertionError("Failed publication must stop further operations.")
+        finally:
+            os.rename = original_rename
+            fail_db.close()
 
     print("All tests passed.")
 
