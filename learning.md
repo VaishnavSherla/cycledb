@@ -91,3 +91,9 @@
   3. Replay PUT -> set offset; DELETE -> remove key.
   4. Empty value isn't deletion; operation field distinguishes them.
   5. Old bytes stay until compaction.
+
+- TTL
+  1. Store absolute expiration timestamp; 0 -> no TTL, so it survives restart.
+  2. Lazy expiration -> check deadline during get().
+  3. Expired bytes stay until compaction.
+

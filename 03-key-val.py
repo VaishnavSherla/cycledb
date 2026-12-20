@@ -1,5 +1,6 @@
 import os
 import struct
+import time
 import zlib
 from pathlib import Path
 from typing import BinaryIO
@@ -7,17 +8,29 @@ import errno
 import fcntl
 
 MAGIC = b"CYDB"
-FORMAT_VERSION = 2 # Checksum format version
+FORMAT_VERSION = 3  # TTL format version
 FILE_HEADER = struct.Struct(">4sI") # 8 bytes: magic, version
 
-HEADER = struct.Struct(">BII")
+HEADER = struct.Struct(">BIIQ")  # op, key length, value length, expires_at_ms
 MAX_KEY_SIZE = 64 * 1024  # 64 KiB
 MAX_VALUE_SIZE = 1024 * 1024  # 1 MiB
 CHECKSUM = struct.Struct(">I")  # 4 bytes
-# [CHECKSUM][HEADER(1 Byte, KEY LENGTH, VALUE LENGTH)][KEY][VALUE]
-
+# [CHECKSUM][HEADER(op, KEY LENGTH, VALUE LENGTH, EXPIRES_AT_MS)][KEY][VALUE]
+MAX_TIMESTAMP = 2**64 - 1  # unsigned 64-bit millisecond timestamp
 PUT = 1
 DELETE = 2
+
+
+def now_ms() -> int:
+    return int(time.time() * 1000)
+
+
+def is_expired(expires_at_ms: int, now: int | None = None) -> bool:
+    if expires_at_ms == 0:
+        return False
+    if now is None:
+        now = now_ms()
+    return now >= expires_at_ms
 
 class InvalidRecordError(Exception):
     """Stored bytes do not form a valid record."""
@@ -74,20 +87,26 @@ def validate_value(value: bytes) -> None:
     if len(value) > MAX_VALUE_SIZE:
         raise ValueError(f"Value must not exceed {MAX_VALUE_SIZE} bytes.")
 
-def encode_record(key: bytes, value: bytes, operation: int) -> bytes:
+def encode_record(key: bytes, value: bytes, operation: int, expires_at_ms: int = 0) -> bytes:
     validate_key(key)
     validate_value(value)
     if operation not in (PUT, DELETE):
         raise ValueError("Unknown operation.")
+    if not isinstance(expires_at_ms, int):
+        raise TypeError("Expiration must be integer")
+    if not 0 <= expires_at_ms <= MAX_TIMESTAMP:
+        raise ValueError("Expiration is out of bounds")
     if operation == DELETE and value != b"":
         raise ValueError("DELETE records must have an empty value")
+    if operation == DELETE and expires_at_ms != 0:
+        raise ValueError("DELETE records must not have an expiration")
     
-    header = HEADER.pack(operation, len(key), len(value))
+    header = HEADER.pack(operation, len(key), len(value), expires_at_ms)
     body = header + key + value
     checksum = zlib.crc32(body)
     return CHECKSUM.pack(checksum) + body
 
-def read_record(file: BinaryIO) -> tuple[int, bytes, bytes] | None:
+def read_record(file: BinaryIO) -> tuple[int, bytes, bytes, int] | None:
     # Intended for blocking, buffered regular files.
     offset = file.tell()
     checksum_bytes = file.read(CHECKSUM.size)
@@ -102,7 +121,7 @@ def read_record(file: BinaryIO) -> tuple[int, bytes, bytes] | None:
     if len(header) != HEADER.size:
         raise IncompleteRecordError(f"Incomplete record header at offset {offset}.")
 
-    operation, key_length, value_length = HEADER.unpack(header)
+    operation, key_length, value_length, expires_at_ms = HEADER.unpack(header)
     
     if operation not in (PUT, DELETE):
         raise InvalidRecordError("Unknown Operation")
@@ -112,6 +131,8 @@ def read_record(file: BinaryIO) -> tuple[int, bytes, bytes] | None:
         raise InvalidRecordError(f"Stored value length is out of bounds at offset {offset}.")
     if operation == DELETE and value_length != 0:
         raise InvalidRecordError(f"DELETE has a value at offset {offset}")
+    if operation == DELETE and expires_at_ms != 0:
+        raise InvalidRecordError(f"DELETE has an expiration at offset {offset}")
     key = file.read(key_length)
     value = file.read(value_length)
     if len(key) != key_length or len(value) != value_length:
@@ -122,7 +143,7 @@ def read_record(file: BinaryIO) -> tuple[int, bytes, bytes] | None:
     if zlib.crc32(body) != stored_checksum:
         raise InvalidRecordError(f"Checksum mismatch at offset {offset}; data may be corrupted.")
     
-    return operation, key, value
+    return operation, key, value, expires_at_ms
 
 
 class Database:
@@ -201,9 +222,18 @@ class Database:
 
         return offset
     
-    def put(self, key: bytes, value: bytes) -> int:
+    def put(self, key: bytes, value: bytes, ttl_ms: int | None = None) -> int:
         self._ensure_usable()
-        record = encode_record(key, value, PUT)
+        expires_at_ms = 0
+        if ttl_ms is not None:
+            if not isinstance(ttl_ms, int):
+                raise TypeError("TTL must be an integer.")
+            if ttl_ms < 0:
+                raise ValueError("TTL must not be negative.")
+            expires_at_ms = now_ms() + ttl_ms
+            if expires_at_ms > MAX_TIMESTAMP:
+                raise ValueError("Expiration is out of bounds")
+        record = encode_record(key, value, PUT, expires_at_ms)
         offset = self._append_record(record)
         self.keydir[key] = offset
         return offset
@@ -230,18 +260,22 @@ class Database:
             raise
         if record is None:
             raise InvalidRecordError(f"Keydir points to EOF at offset {offset}.")
-        operation, stored_key, value = record
+        operation, stored_key, value, expires_at_ms = record
         if operation != PUT:
             raise InvalidRecordError(
                 f"Keydir points to a non-PUT record at offset {offset}."
             )
         if stored_key != key:
             raise InvalidRecordError(f"Key mismatch at offset {offset}.")
+        if is_expired(expires_at_ms):
+            self.keydir.pop(key, None)
+            return None
         return value
 
     def _rebuild_keydir(self) -> None:
         rebuilt: dict[bytes, int] = {}
         mode = "r+b" if self.repair_incomplete_tail else "rb"
+        replay_now_ms = now_ms()
 
         with self.path.open(mode) as file:
             read_file_header(file)
@@ -263,9 +297,12 @@ class Database:
 
                 if record is None:
                     break
-                operation, key, _ = record
+                operation, key, _, expires_at_ms = record
                 if operation == PUT:
-                    rebuilt[key] = last_good_end
+                    if is_expired(expires_at_ms, replay_now_ms):
+                        rebuilt.pop(key, None)
+                    else:
+                        rebuilt[key] = last_good_end
                 else:
                     rebuilt.pop(key, None)
                 last_good_end = file.tell()
@@ -343,6 +380,14 @@ def run_tests() -> None:
             second.close()
             raise AssertionError("Second open should fail.")
         first.close()
+
+        ttl_path = Path(directory) / "ttl.db"
+        ttl_db = Database(ttl_path)
+        ttl_db.put(b"ttl-key", b"ttl-val", ttl_ms=20)
+        assert ttl_db.get(b"ttl-key") == b"ttl-val"
+        time.sleep(0.05) # 50 ms
+        assert ttl_db.get(b"ttl-key") is None
+        ttl_db.close()
 
     print("All tests passed.")
 
