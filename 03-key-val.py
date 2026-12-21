@@ -1,3 +1,4 @@
+import json
 import os
 import re
 import struct
@@ -24,6 +25,10 @@ DELETE = 2
 DEFAULT_MAX_SEGMENT_SIZE = 64 * 1024 * 1024  # 64 MiB
 SEGMENT_NAME = re.compile(r"^(\d{8})\.log$")
 TEMP_SEGMENT_NAME = re.compile(r"^(\d{8})\.log\.tmp$")
+MANIFEST_NAME = "MANIFEST"
+TEMP_MANIFEST_NAME = "MANIFEST.tmp"
+MANIFEST_MAGIC = "CYMF"
+MANIFEST_VERSION = 1
 
 
 @dataclass(frozen=True)
@@ -62,6 +67,10 @@ def fsync_directory(directory: Path) -> None:
     finally:
         os.close(fd)
 
+def flush_and_sync(file: BinaryIO) -> None:
+    file.flush()
+    os.fsync(file.fileno())
+
 def backup_incomplete_tail(db_path: Path, tail: bytes) -> None:
     # Incomplete does not prove an interrupted append.
     # Keep the dropped bytes before truncating.
@@ -70,8 +79,7 @@ def backup_incomplete_tail(db_path: Path, tail: bytes) -> None:
         written = backup.write(tail)
         if written != len(tail):
             raise OSError("Incomplete tail backup write.")
-        backup.flush()
-        os.fsync(backup.fileno())
+        flush_and_sync(backup)
     fsync_directory(backup_path.parent)
 
 def read_file_header(file: BinaryIO) -> None:
@@ -83,6 +91,46 @@ def read_file_header(file: BinaryIO) -> None:
         raise InvalidFileError("Invalid magic bytes.")
     if version != FORMAT_VERSION:
         raise InvalidFileError(f"Unsupported format version: {version}.")
+
+
+def encode_manifest(segment_ids: list[int]) -> bytes:
+    if not segment_ids:
+        raise InvalidFileError("Manifest must list at least one segment.")
+    previous = 0
+    for segment_id in segment_ids:
+        if not isinstance(segment_id, int) or isinstance(segment_id, bool) or segment_id <= previous:
+            raise InvalidFileError("Manifest segment ids must be strictly increasing.")
+        previous = segment_id
+    payload = {
+        "magic": MANIFEST_MAGIC,
+        "version": MANIFEST_VERSION,
+        "segments": segment_ids,
+    }
+    return (json.dumps(payload, indent=2) + "\n").encode("utf-8")
+
+
+def decode_manifest(data: bytes) -> list[int]:
+    try:
+        payload = json.loads(data.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise InvalidFileError("Manifest is not valid JSON.") from error
+    if not isinstance(payload, dict):
+        raise InvalidFileError("Manifest must be a JSON object.")
+    if payload.get("magic") != MANIFEST_MAGIC:
+        raise InvalidFileError("Invalid manifest magic.")
+    if payload.get("version") != MANIFEST_VERSION:
+        raise InvalidFileError(f"Unsupported manifest version: {payload.get('version')}.")
+    segments = payload.get("segments")
+    if not isinstance(segments, list) or not segments:
+        raise InvalidFileError("Manifest segment list is invalid.")
+    ids: list[int] = []
+    previous = 0
+    for segment_id in segments:
+        if not isinstance(segment_id, int) or isinstance(segment_id, bool) or segment_id <= previous:
+            raise InvalidFileError("Manifest segment ids must be strictly increasing.")
+        ids.append(segment_id)
+        previous = segment_id
+    return ids
 
 
 def validate_key(key: bytes) -> None:
@@ -177,15 +225,16 @@ class Database:
         self.repair_incomplete_tail = repair_incomplete_tail
         self.max_segment_size = max_segment_size
         self.active_segment_id = 1
+        self.segment_ids: list[int] = []
         self._lock_file = self._acquire_lock()
 
         try:
-            self._ensure_database_directory()
+            self._prepare_database_directory()
+            self._read_or_create_manifest()
+            self._check_listed_files()
             self._rebuild_keydir()
-            with self._segment_path(self.active_segment_id).open("rb") as file:
-                os.fsync(file.fileno())
-            fsync_directory(self.path)
-            fsync_directory(self.path.parent)
+            self._sync_selected_state()
+            self._cleanup_unpublished_files()
             self._closed = False
         finally:
             # If startup fails, then release the lock.
@@ -198,7 +247,13 @@ class Database:
     def _temp_segment_path(self, segment_id: int) -> Path:
         return self.path / f"{segment_id:08d}.log.tmp"
 
-    def _ensure_database_directory(self) -> None:
+    def _manifest_path(self) -> Path:
+        return self.path / MANIFEST_NAME
+
+    def _temp_manifest_path(self) -> Path:
+        return self.path / TEMP_MANIFEST_NAME
+
+    def _prepare_database_directory(self) -> None:
         created = False
         try:
             self.path.mkdir()
@@ -209,18 +264,62 @@ class Database:
         if created:
             fsync_directory(self.path.parent)
 
-        self._recover_unpublished_segments()
-        segment_ids = self._list_segment_ids()
-        if not segment_ids:
-            self._create_segment(1)
-            self.active_segment_id = 1
-        else:
-            self.active_segment_id = segment_ids[-1]
+    def _is_temporary_name(self, name: str) -> bool:
+        return name == TEMP_MANIFEST_NAME or TEMP_SEGMENT_NAME.fullmatch(name) is not None
 
-    def _recover_unpublished_segments(self) -> None:
-        removed = False
+    def _read_or_create_manifest(self) -> None:
+        manifest_path = self._manifest_path()
+        if manifest_path.exists():
+            if not manifest_path.is_file():
+                raise InvalidFileError(f"Manifest path is not a file: {manifest_path}")
+            self.segment_ids = self._read_manifest()
+            return
+
+        disk_ids = self._scan_segment_ids()
+        if not disk_ids:
+            self._create_segment(1)
+            disk_ids = [1]
+        self.segment_ids = disk_ids
+        self._write_manifest(self.segment_ids)
+
+    def _check_listed_files(self) -> None:
+        for segment_id in self.segment_ids:
+            path = self._segment_path(segment_id)
+            if not path.is_file():
+                raise InvalidFileError(f"Manifest lists missing segment {path.name}.")
+
         for child in self.path.iterdir():
-            if TEMP_SEGMENT_NAME.fullmatch(child.name) is None:
+            if child.name == MANIFEST_NAME or self._is_temporary_name(child.name):
+                if not child.is_file():
+                    raise InvalidFileError(f"Unexpected path in database directory: {child.name}")
+                continue
+            match = SEGMENT_NAME.fullmatch(child.name)
+            if match is None or not child.is_file():
+                raise InvalidFileError(f"Unexpected path in database directory: {child.name}")
+
+        self.active_segment_id = self.segment_ids[-1]
+
+    def _sync_selected_state(self) -> None:
+        with self._segment_path(self.active_segment_id).open("rb") as file:
+            os.fsync(file.fileno())
+        fsync_directory(self.path)
+        fsync_directory(self.path.parent)
+
+    def _cleanup_unpublished_files(self) -> None:
+        live = set(self.segment_ids)
+        removed = False
+        for child in list(self.path.iterdir()):
+            if self._is_temporary_name(child.name):
+                if not child.is_file():
+                    raise InvalidFileError(f"Unexpected path in database directory: {child.name}")
+                child.unlink()
+                removed = True
+                continue
+            match = SEGMENT_NAME.fullmatch(child.name)
+            if match is None:
+                continue
+            segment_id = int(match.group(1))
+            if segment_id in live:
                 continue
             if not child.is_file():
                 raise InvalidFileError(f"Unexpected path in database directory: {child.name}")
@@ -229,29 +328,57 @@ class Database:
         if removed:
             fsync_directory(self.path)
 
-    def _list_segment_ids(self) -> list[int]:
+    def _scan_segment_ids(self) -> list[int]:
         ids: list[int] = []
         for child in self.path.iterdir():
+            if child.name == MANIFEST_NAME or self._is_temporary_name(child.name):
+                if not child.is_file():
+                    raise InvalidFileError(f"Unexpected path in database directory: {child.name}")
+                continue
             match = SEGMENT_NAME.fullmatch(child.name)
             if match is None or not child.is_file():
                 raise InvalidFileError(f"Unexpected path in database directory: {child.name}")
             ids.append(int(match.group(1)))
         ids.sort()
-        if ids and ids != list(range(1, len(ids) + 1)):
-            raise InvalidFileError("Segment ids must be contiguous and start at 1.")
         return ids
+
+    def _read_manifest(self) -> list[int]:
+        return decode_manifest(self._manifest_path().read_bytes())
+
+    def _write_manifest(self, segment_ids: list[int]) -> None:
+        tmp_path = self._temp_manifest_path()
+        if tmp_path.exists():
+            raise InvalidFileError(f"Temporary manifest already exists: {tmp_path.name}")
+        payload = encode_manifest(segment_ids)
+        with tmp_path.open("xb") as file:
+            if file.write(payload) != len(payload):
+                raise OSError("Incomplete manifest write.")
+            flush_and_sync(file)
+        os.replace(tmp_path, self._manifest_path())
+        fsync_directory(self.path)
+
+    def _allocate_segment_id(self) -> int:
+        ids = self._scan_segment_ids()
+        for child in self.path.iterdir():
+            match = TEMP_SEGMENT_NAME.fullmatch(child.name)
+            if match is not None:
+                ids.append(int(match.group(1)))
+        if not ids:
+            return 1
+        return max(ids) + 1
 
     def _create_segment(self, segment_id: int) -> None:
         path = self._segment_path(segment_id)
         tmp_path = self._temp_segment_path(segment_id)
         if path.exists():
             raise InvalidFileError(f"Segment already exists: {path.name}")
+        if tmp_path.exists():
+            raise InvalidFileError(f"Temporary segment already exists: {tmp_path.name}")
         with tmp_path.open("xb") as file:
             header = FILE_HEADER.pack(MAGIC, FORMAT_VERSION)
             if file.write(header) != len(header):
                 raise OSError("Incomplete file-header write.")
-            file.flush()
-            os.fsync(file.fileno())
+            flush_and_sync(file)
         if path.exists():
             raise InvalidFileError(f"Segment already exists: {path.name}")
         os.rename(tmp_path, path)
@@ -292,14 +419,20 @@ class Database:
         if not has_records or not would_exceed:
             return
 
-        next_id = self.active_segment_id + 1
+        next_id = self._allocate_segment_id()
         try:
             self._create_segment(next_id)
         except (OSError, InvalidFileError):
             # Publication may have left a temp or renamed segment on disk.
             self._failed = True
             raise
+        self.segment_ids.append(next_id)
         self.active_segment_id = next_id
+        try:
+            self._write_manifest(self.segment_ids)
+        except (OSError, InvalidFileError):
+            self._failed = True
+            raise
 
     def _append_record(self, record: bytes) -> Entry:
         try:
@@ -310,8 +443,7 @@ class Database:
                 written = file.write(record)
                 if written != len(record):
                     raise OSError("Incomplete record write.")
-                file.flush()
-                os.fsync(file.fileno())
+                flush_and_sync(file)
         except (OSError, InvalidFileError):
             self._failed = True
             raise
@@ -375,16 +507,15 @@ class Database:
     def _rebuild_keydir(self) -> None:
         rebuilt: dict[bytes, Entry] = {}
         replay_now_ms = now_ms()
-        segment_ids = self._list_segment_ids()
-        if not segment_ids:
+        if not self.segment_ids:
             raise InvalidFileError("Database directory has no segments.")
 
-        for index, segment_id in enumerate(segment_ids):
-            is_newest = index == len(segment_ids) - 1
+        for index, segment_id in enumerate(self.segment_ids):
+            is_newest = index == len(self.segment_ids) - 1
             repair = self.repair_incomplete_tail and is_newest
             self._replay_segment(segment_id, rebuilt, replay_now_ms, repair)
 
-        self.active_segment_id = segment_ids[-1]
+        self.active_segment_id = self.segment_ids[-1]
         self.keydir = rebuilt
 
     def _replay_segment(
@@ -409,8 +540,7 @@ class Database:
                     backup_incomplete_tail(self.path, tail)
                     file.seek(last_good_end)
                     file.truncate()
-                    file.flush()
-                    os.fsync(file.fileno())
+                    flush_and_sync(file)
                     break
 
                 if record is None:

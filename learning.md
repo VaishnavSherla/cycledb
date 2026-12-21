@@ -103,3 +103,16 @@
   3. Keydir -> key to (segment ID, offset).
   4. Rotate before exceeding target; oversized record gets its own segment.
   5. Replay segments oldest to newest.
+
+- Flush n fsync
+  1. flush() pushes Python's buffer to the OS.
+  2. fsync() asks the OS to persist that file.
+  3. Keep them together so a durable write is one step.
+
+- Manifest
+  1. JSON file listing the live segment IDs, oldest to newest.
+  2. Directory listing alone is not enough once files can be replaced, because leftovers can remain.
+  3. Write MANIFEST.tmp, flush n fsync, replace MANIFEST, then fsync the directory.
+  4. The replace is the commit point. Crash before it keeps the old segments; crash after it keeps the new ones.
+  5. Open order: read manifest, check listed files, replay, sync, then clean up leftovers.
+  6. Invalid JSON, wrong magic/version, or a bad segment list -> reject.
