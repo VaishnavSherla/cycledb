@@ -26,7 +26,7 @@
   1. Lazy expiration first.
   2. Background cleanup later if needed.
 - [x] Log rotation into multiple files
-- [ ] Log compaction
+- [x] Log compaction
   1. Remove stale records n reclaim disk space.
   2. Safely handle tombstones n expired records.
   3. Publish compacted files crash-safely.

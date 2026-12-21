@@ -23,6 +23,8 @@ MAX_TIMESTAMP = 2**64 - 1  # unsigned 64-bit millisecond timestamp
 PUT = 1
 DELETE = 2
 DEFAULT_MAX_SEGMENT_SIZE = 64 * 1024 * 1024  # 64 MiB
+DEFAULT_COMPACTION_MIN_BYTES = 1024 * 1024  # 1 MiB
+DEFAULT_COMPACTION_GARBAGE_RATIO = 0.5
 SEGMENT_NAME = re.compile(r"^(\d{8})\.log$")
 TEMP_SEGMENT_NAME = re.compile(r"^(\d{8})\.log\.tmp$")
 MANIFEST_NAME = "MANIFEST"
@@ -35,6 +37,7 @@ MANIFEST_VERSION = 1
 class Entry:
     segment_id: int
     offset: int
+    size: int
 
 
 def now_ms() -> int:
@@ -211,6 +214,8 @@ class Database:
         path: str | Path,
         repair_incomplete_tail: bool = False,
         max_segment_size: int = DEFAULT_MAX_SEGMENT_SIZE,
+        compaction_min_bytes: int = DEFAULT_COMPACTION_MIN_BYTES,
+        compaction_garbage_ratio: float = DEFAULT_COMPACTION_GARBAGE_RATIO,
     ):
         self.path = Path(path).resolve()
 
@@ -218,14 +223,22 @@ class Database:
             raise FileNotFoundError(f"Parent directory does not exist: {self.path.parent}")
         if not isinstance(max_segment_size, int) or max_segment_size <= FILE_HEADER.size:
             raise ValueError("max_segment_size must be an integer larger than the file header.")
+        if not isinstance(compaction_min_bytes, int) or compaction_min_bytes < 0:
+            raise ValueError("compaction_min_bytes must be a non-negative integer.")
+        if not isinstance(compaction_garbage_ratio, (int, float)) or not 0 < compaction_garbage_ratio <= 1:
+            raise ValueError("compaction_garbage_ratio must be in (0, 1].")
         
         self._failed = False
         self._closed = True
         self.keydir: dict[bytes, Entry] = {}
         self.repair_incomplete_tail = repair_incomplete_tail
         self.max_segment_size = max_segment_size
+        self.compaction_min_bytes = compaction_min_bytes
+        self.compaction_garbage_ratio = float(compaction_garbage_ratio)
         self.active_segment_id = 1
         self.segment_ids: list[int] = []
+        self.total_bytes = 0
+        self.live_bytes = 0
         self._lock_file = self._acquire_lock()
 
         try:
@@ -235,6 +248,7 @@ class Database:
             self._rebuild_keydir()
             self._sync_selected_state()
             self._cleanup_unpublished_files()
+            self._refresh_byte_counts()
             self._closed = False
         finally:
             # If startup fails, then release the lock.
@@ -264,9 +278,6 @@ class Database:
         if created:
             fsync_directory(self.path.parent)
 
-    def _is_temporary_name(self, name: str) -> bool:
-        return name == TEMP_MANIFEST_NAME or TEMP_SEGMENT_NAME.fullmatch(name) is not None
-
     def _read_or_create_manifest(self) -> None:
         manifest_path = self._manifest_path()
         if manifest_path.exists():
@@ -275,11 +286,13 @@ class Database:
             self.segment_ids = self._read_manifest()
             return
 
-        disk_ids = self._scan_segment_ids()
-        if not disk_ids:
-            self._create_segment(1)
-            disk_ids = [1]
-        self.segment_ids = disk_ids
+        for child in self.path.iterdir():
+            if SEGMENT_NAME.fullmatch(child.name) is not None:
+                raise InvalidFileError("Database has segment files but no manifest.")
+            if self._is_temporary_name(child.name):
+                raise InvalidFileError("Database has temporary files but no manifest.")
+        self._create_segment(1)
+        self.segment_ids = [1]
         self._write_manifest(self.segment_ids)
 
     def _check_listed_files(self) -> None:
@@ -304,6 +317,9 @@ class Database:
             os.fsync(file.fileno())
         fsync_directory(self.path)
         fsync_directory(self.path.parent)
+
+    def _is_temporary_name(self, name: str) -> bool:
+        return name == TEMP_MANIFEST_NAME or TEMP_SEGMENT_NAME.fullmatch(name) is not None
 
     def _cleanup_unpublished_files(self) -> None:
         live = set(self.segment_ids)
@@ -409,6 +425,13 @@ class Database:
         if self._failed:
             raise RuntimeError("Database is in a failed state; recovery is required.")
 
+    def _refresh_byte_counts(self) -> None:
+        self.total_bytes = sum(
+            self._segment_path(segment_id).stat().st_size
+            for segment_id in self.segment_ids
+        )
+        self.live_bytes = sum(entry.size for entry in self.keydir.values())
+
     def _maybe_rotate(self, record_size: int) -> None:
         active_path = self._segment_path(self.active_segment_id)
         size = active_path.stat().st_size
@@ -428,6 +451,7 @@ class Database:
             raise
         self.segment_ids.append(next_id)
         self.active_segment_id = next_id
+        self.total_bytes += FILE_HEADER.size
         try:
             self._write_manifest(self.segment_ids)
         except (OSError, InvalidFileError):
@@ -448,9 +472,21 @@ class Database:
             self._failed = True
             raise
 
-        return Entry(self.active_segment_id, offset)
+        self.total_bytes += len(record)
+        return Entry(self.active_segment_id, offset, len(record))
+
+    def _maybe_compact(self) -> None:
+        if self.total_bytes < self.compaction_min_bytes:
+            return
+        header_bytes = len(self.segment_ids) * FILE_HEADER.size
+        garbage_bytes = self.total_bytes - self.live_bytes - header_bytes
+        if garbage_bytes <= 0:
+            return
+        if garbage_bytes / self.total_bytes < self.compaction_garbage_ratio:
+            return
+        self.compact()
     
-    def put(self, key: bytes, value: bytes, ttl_ms: int | None = None) -> int:
+    def put(self, key: bytes, value: bytes, ttl_ms: int | None = None) -> None:
         self._ensure_usable()
         expires_at_ms = 0
         if ttl_ms is not None:
@@ -462,15 +498,24 @@ class Database:
             if expires_at_ms > MAX_TIMESTAMP:
                 raise ValueError("Expiration is out of bounds")
         record = encode_record(key, value, PUT, expires_at_ms)
+        old = self.keydir.get(key)
         entry = self._append_record(record)
         self.keydir[key] = entry
-        return entry.offset
+        if old is None:
+            self.live_bytes += entry.size
+        else:
+            self.live_bytes += entry.size - old.size
+        self._maybe_compact()
 
     def delete(self, key: bytes) -> None:
         self._ensure_usable()
         record = encode_record(key, b"", DELETE)
+        old = self.keydir.get(key)
         self._append_record(record)
         self.keydir.pop(key, None)
+        if old is not None:
+            self.live_bytes -= old.size
+        self._maybe_compact()
     
     def get(self, key: bytes) -> bytes | None:
         self._ensure_usable()
@@ -479,6 +524,14 @@ class Database:
         if entry is None:
             return None
 
+        value, expires_at_ms = self._read_validated_put(key, entry)
+        if is_expired(expires_at_ms):
+            self.keydir.pop(key, None)
+            self.live_bytes -= entry.size
+            return None
+        return value
+
+    def _read_validated_put(self, key: bytes, entry: Entry) -> tuple[bytes, int]:
         try:
             with self._segment_path(entry.segment_id).open("rb") as file:
                 file.seek(entry.offset)
@@ -499,10 +552,107 @@ class Database:
             raise InvalidRecordError(
                 f"Key mismatch in segment {entry.segment_id} at offset {entry.offset}."
             )
-        if is_expired(expires_at_ms):
-            self.keydir.pop(key, None)
-            return None
-        return value
+        return value, expires_at_ms
+
+    def compact(self) -> None:
+        self._ensure_usable()
+        try:
+            self._compact()
+        except (OSError, InvalidFileError, InvalidRecordError):
+            self._failed = True
+            raise
+
+    def _compact(self) -> None:
+        compact_now_ms = now_ms()
+        new_keydir: dict[bytes, Entry] = {}
+        new_segment_ids: list[int] = []
+        writer_id: int | None = None
+        writer_file: BinaryIO | None = None
+        writer_tmp: Path | None = None
+        writer_size = 0
+
+        def finish_writer() -> None:
+            nonlocal writer_id, writer_file, writer_tmp, writer_size
+            if writer_file is None or writer_id is None or writer_tmp is None:
+                return
+            flush_and_sync(writer_file)
+            writer_file.close()
+            path = self._segment_path(writer_id)
+            if path.exists():
+                raise InvalidFileError(f"Segment already exists: {path.name}")
+            os.rename(writer_tmp, path)
+            new_segment_ids.append(writer_id)
+            writer_id = None
+            writer_file = None
+            writer_tmp = None
+            writer_size = 0
+
+        def start_writer() -> None:
+            nonlocal writer_id, writer_file, writer_tmp, writer_size
+            finish_writer()
+            writer_id = self._allocate_segment_id()
+            writer_tmp = self._temp_segment_path(writer_id)
+            path = self._segment_path(writer_id)
+            if path.exists() or writer_tmp.exists():
+                raise InvalidFileError(f"Segment already exists: {path.name}")
+            writer_file = writer_tmp.open("xb")
+            header = FILE_HEADER.pack(MAGIC, FORMAT_VERSION)
+            if writer_file.write(header) != len(header):
+                raise OSError("Incomplete file-header write.")
+            writer_size = FILE_HEADER.size
+
+        def append_live(record: bytes) -> Entry:
+            nonlocal writer_size
+            if (
+                writer_file is None
+                or (
+                    writer_size > FILE_HEADER.size
+                    and writer_size + len(record) > self.max_segment_size
+                )
+            ):
+                start_writer()
+            assert writer_file is not None and writer_id is not None
+            offset = writer_size
+            written = writer_file.write(record)
+            if written != len(record):
+                raise OSError("Incomplete record write.")
+            writer_size += len(record)
+            return Entry(writer_id, offset, len(record))
+
+        try:
+            # copy
+            for key, entry in self.keydir.items():
+                value, expires_at_ms = self._read_validated_put(key, entry)
+                if is_expired(expires_at_ms, compact_now_ms):
+                    continue
+                record = encode_record(key, value, PUT, expires_at_ms)
+                new_keydir[key] = append_live(record)
+            finish_writer()
+
+            # sync
+            active_id = self._allocate_segment_id()
+            self._create_segment(active_id)
+            new_segment_ids.append(active_id)
+            fsync_directory(self.path)
+
+            # publish
+            old_segment_ids = list(self.segment_ids)
+            self._write_manifest(new_segment_ids)
+
+            # switch
+            self.keydir = new_keydir
+            self.segment_ids = new_segment_ids
+            self.active_segment_id = active_id
+
+            # cleanup
+            for segment_id in old_segment_ids:
+                self._segment_path(segment_id).unlink()
+            fsync_directory(self.path)
+            self._refresh_byte_counts()
+        except Exception:
+            if writer_file is not None:
+                writer_file.close()
+            raise
 
     def _rebuild_keydir(self) -> None:
         rebuilt: dict[bytes, Entry] = {}
@@ -546,11 +696,12 @@ class Database:
                 if record is None:
                     break
                 operation, key, _, expires_at_ms = record
+                record_size = file.tell() - last_good_end
                 if operation == PUT:
                     if is_expired(expires_at_ms, replay_now_ms):
                         rebuilt.pop(key, None)
                     else:
-                        rebuilt[key] = Entry(segment_id, last_good_end)
+                        rebuilt[key] = Entry(segment_id, last_good_end, record_size)
                 else:
                     rebuilt.pop(key, None)
                 last_good_end = file.tell()
@@ -577,7 +728,7 @@ def run_tests() -> None:
         path = Path(directory) / "test.db"
         db = Database(path)
 
-        assert db.put(b"key1", b"value1") == FILE_HEADER.size
+        db.put(b"key1", b"value1")
         assert db.get(b"key1") == b"value1"
         db.put(b"key2", b"value2")
         db.put(b"key1", b"value3")
@@ -612,6 +763,7 @@ def run_tests() -> None:
             FILE_HEADER.pack(MAGIC, FORMAT_VERSION) +
             encode_record(b"key", b"value", PUT)[:-1]
         )
+        (broken_path / "MANIFEST").write_bytes(encode_manifest([1]))
         try:
             Database(broken_path)
         except InvalidRecordError:
@@ -687,6 +839,95 @@ def run_tests() -> None:
         finally:
             os.rename = original_rename
             fail_db.close()
+
+        compact_path = Path(directory) / "compact.db"
+        compact_db = Database(compact_path, max_segment_size=80)
+        compact_db.put(b"keep", b"value-1")
+        compact_db.put(b"drop", b"gone")
+        compact_db.put(b"keep", b"value-2")
+        compact_db.put(b"ttl", b"soon", ttl_ms=20)
+        compact_db.delete(b"drop")
+        time.sleep(0.05)
+        before_bytes = compact_db.total_bytes
+        compact_db.compact()
+        assert compact_db.get(b"keep") == b"value-2"
+        assert compact_db.get(b"drop") is None
+        assert compact_db.get(b"ttl") is None
+        assert compact_db.total_bytes < before_bytes
+        assert (compact_path / "MANIFEST").is_file()
+        compact_db.close()
+        compact_reopened = Database(compact_path, max_segment_size=80)
+        assert compact_reopened.get(b"keep") == b"value-2"
+        assert compact_reopened.get(b"drop") is None
+        compact_reopened.close()
+
+        orphan_path = Path(directory) / "orphan.db"
+        orphan_db = Database(orphan_path)
+        orphan_db.put(b"keep", b"value")
+        orphan_db.close()
+        (orphan_path / "00000002.log").write_bytes(FILE_HEADER.pack(MAGIC, FORMAT_VERSION))
+        (orphan_path / "MANIFEST.tmp").write_bytes(b"CY")
+        orphan_reopened = Database(orphan_path)
+        assert orphan_reopened.get(b"keep") == b"value"
+        assert not (orphan_path / "00000002.log").exists()
+        assert not (orphan_path / "MANIFEST.tmp").exists()
+        orphan_reopened.close()
+
+        missing_manifest_path = Path(directory) / "no-manifest.db"
+        missing_manifest_path.mkdir()
+        (missing_manifest_path / "00000001.log").write_bytes(
+            FILE_HEADER.pack(MAGIC, FORMAT_VERSION) +
+            encode_record(b"keep", b"value", PUT)
+        )
+        try:
+            Database(missing_manifest_path)
+        except InvalidFileError:
+            pass
+        else:
+            raise AssertionError("Existing segments without a manifest should be rejected.")
+        assert (missing_manifest_path / "00000001.log").is_file()
+
+        missing_listed_path = Path(directory) / "missing-listed.db"
+        missing_listed_db = Database(missing_listed_path)
+        missing_listed_db.put(b"keep", b"value")
+        missing_listed_db.close()
+        (missing_listed_path / "MANIFEST").write_bytes(encode_manifest([2]))
+        try:
+            Database(missing_listed_path)
+        except InvalidFileError:
+            pass
+        else:
+            raise AssertionError("Manifest listing a missing segment should be rejected.")
+        assert (missing_listed_path / "00000001.log").is_file()
+
+        expired_put_path = Path(directory) / "expired-put.db"
+        expired_put_db = Database(
+            expired_put_path,
+            compaction_min_bytes=1,
+            compaction_garbage_ratio=0.1,
+        )
+        expired_put_db.put(b"keep", b"value")
+        expired_put_db.put(b"gone", b"soon", ttl_ms=0)
+        expired_put_db.close()
+
+        failed_open_path = Path(directory) / "failed-open.db"
+        failed_open_db = Database(failed_open_path)
+        failed_open_db.put(b"keep", b"value")
+        failed_open_db.close()
+        live_log = failed_open_path / "00000001.log"
+        live_log.write_bytes(live_log.read_bytes()[:-1])
+        (failed_open_path / "00000002.log").write_bytes(FILE_HEADER.pack(MAGIC, FORMAT_VERSION))
+        (failed_open_path / "00000003.log.tmp").write_bytes(b"CY")
+        (failed_open_path / "MANIFEST.tmp").write_bytes(b"CY")
+        before_failed_open = sorted(child.name for child in failed_open_path.iterdir())
+        try:
+            Database(failed_open_path)
+        except InvalidRecordError:
+            pass
+        else:
+            raise AssertionError("Truncated live segment should be rejected.")
+        after_failed_open = sorted(child.name for child in failed_open_path.iterdir())
+        assert after_failed_open == before_failed_open
 
     print("All tests passed.")
 

@@ -111,8 +111,17 @@
 
 - Manifest
   1. JSON file listing the live segment IDs, oldest to newest.
-  2. Directory listing alone is not enough once files can be replaced, because leftovers can remain.
+  2. Directory listing alone is not enough after compaction, because leftover files can remain.
   3. Write MANIFEST.tmp, flush n fsync, replace MANIFEST, then fsync the directory.
   4. The replace is the commit point. Crash before it keeps the old segments; crash after it keeps the new ones.
-  5. Open order: read manifest, check listed files, replay, sync, then clean up leftovers.
-  6. Invalid JSON, wrong magic/version, or a bad segment list -> reject.
+  5. Existing `.log` files with no manifest -> reject. Only a fresh empty directory is initialized automatically.
+  6. Open order: read manifest, check listed files, replay, sync, then clean up leftovers.
+  7. Invalid JSON, wrong magic/version, or a bad segment list -> reject.
+
+- Log compaction
+  1. Copy live PUTs into new segments. Drop stale values, tombstones, n expired keys.
+  2. Build a new keydir while writing those segments, then swap it in after the manifest is durable.
+  3. Order: write replacement segments, flush n fsync, fsync dir, publish manifest, switch keydir, delete originals, fsync dir.
+  4. After the new segments exist, measure total bytes from the files. Don't keep those totals while copying.
+  5. Compact when dead bytes are a large share of the log, and the log is big enough to be worth rewriting.
+  6. Startup deletes unpublished temps n any `.log` files missing from the manifest only after a successful open.
